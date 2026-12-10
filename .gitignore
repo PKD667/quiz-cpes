@@ -29,3 +29,4 @@ dist-ssr
 
 # generated ENS course graph: course material, not published without a decision
 /graph/
+/build/

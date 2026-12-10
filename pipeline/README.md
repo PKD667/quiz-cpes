@@ -1,4 +1,12 @@
-# ENS -> Markdown graph
+# ENS -> topic files
+
+**Rerun it whenever the ENS folder changes: `pipeline/sync.sh`.** Everything is keyed by file
+content hash, so unchanged documents cost nothing, new ones are processed, and changed or
+removed ones are pruned completely (`driver.py prune`: derived data, drafts, published topics,
+review files). Bump `PROMPT_VERSION` in `driver.py` to regenerate everything after a prompt change.
+Review gate and the reviewer prompt: `REVIEW.md`. Stages and design: `../ARCHITECTURE.md`.
+
+## Skeleton graph (`ens2graph.py`)
 
 `ens2graph.py SRC OUT` turns the ENS course tree into one Markdown node per document
 (frontmatter: source, kind, sha256, status) plus an `index.md` per course and a root
