@@ -239,10 +239,15 @@ TEMPLATE = """Rédige en français la fiche d'étude du sujet « {title} » à p
 ## Schémas
 (pour chaque figure utile : « p.N : ce qu'elle montre et ce qu'on doit en conclure »)
 ## Pièges et controverses
-(confusions fréquentes, points que le cours présente comme discutés)
+(UNIQUEMENT ce que le cours lui-même signale comme piège, erreur fréquente ou débat, avec sa page ; \
+si le cours n'en dit rien, écris exactement « Le cours ne signale pas de piège particulier. »)
 
 Longueur visée : {target} tokens, maximum absolu {cap}. Chaque affirmation doit se trouver dans le texte joint ; \
-cite la page entre parenthèses (p.N) en fin de puce. Si une valeur est illisible, écris « illisible », ne devine pas."""
+cite la page entre parenthèses (p.N) en fin de puce. Si une valeur est illisible, écris « illisible » dans cette seule puce, ne devine pas, et ne remplis pas la fiche de remarques \
+sur la lisibilité. Règles de rédaction : la fiche est lue par un étudiant ; n'y écris AUCUNE remarque sur ton travail ou sur \
+le « texte joint », « le texte », « la transcription » ou les « blocs [FIGURE] » ; n'ajoute aucune conclusion, exemple ou \
+mise en garde absents du cours ; recopie les formules exactement (en LaTeX entre $ ou $$) ; écris uniquement en français \
+(pas d'autre langue, sauf les termes anglais que le cours emploie) ; relis chaque formule et chaque nombre avant de répondre."""
 
 
 def draft_one(d, meta, i, t, feedback=None, revisions=0):

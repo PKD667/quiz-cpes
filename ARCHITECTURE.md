@@ -59,6 +59,8 @@ OpenAI-compatible endpoint (the fleet AI router, `USI_AI_URL`), validates them, 
 | `GET /quiz/topics` | course -> topic tree (title, concepts, pages, cached question count) |
 | `GET /quiz/topics/{id}` | the study file ("fiche") |
 | `POST /quiz/questions` `{topic, n, seen}` | questions the client has not seen; cached ones return at once |
+| `POST /quiz/grade` `{topic, id, answer}` | free-text answer: whole-word text match first, otherwise cosine similarity of the router's embedding model (`QUIZ_EMBED_MODEL`; right at >= 0.84, "almost" at 0.70-0.84). Numbers in an accepted answer must appear in the student's answer (embeddings blur 5 and 0.5). Falls back to text match if no embedding model is configured or it is down |
+| `POST /quiz/verdict` `{items:[{topic,id,ok}]}` | 4-5 sentence paragraph in French on what to study, written by the chat model from the missed questions and their course quotes; own concurrency slot so it never waits behind generation; the UI has a plain fallback |
 
 What a generated question must pass before anyone sees it (`validate`):
 
@@ -88,8 +90,8 @@ with a link to the fiche, and an end-of-series recap of the missed questions. No
 
 | Layer | Where | What |
 |---|---|---|
-| Backend | `server/test_app.py` (23) | validation, sanitizer bypass attempts, caching, non-blocking serving, hostile requests, rate limit |
-| Browser | `e2e/shots.py` (120 assertions x 3 viewports/themes) | LaTeX + figure rendering, keyboard flow, French text, no off-origin request, no console error, screenshots |
+| Backend | `server/test_app.py` (33) | validation, sanitizer bypass attempts, caching, non-blocking serving, hostile requests, rate limit |
+| Browser | `e2e/shots.py` (123 assertions x 3 viewports/themes) | LaTeX + figure rendering, keyboard flow, French text, no off-origin request, no console error, screenshots |
 | Review | Haiku subagents | content review of every topic; visual, accessibility and security review of the site |
 
 ## Not deployed yet (decisions needed)

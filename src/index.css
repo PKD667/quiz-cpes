@@ -112,3 +112,7 @@ button.big small { font-weight: 400; opacity: .85; }
 .figure svg [stroke="#2f5d8a"], .figure svg [stroke="blue"] { stroke: var(--accent); }
 .figure svg [fill="#2f5d8a"], .figure svg [fill="blue"] { fill: var(--accent); }
 @media (prefers-reduced-motion: reduce) { .spinner { animation: none; border-top-color: var(--accent); } .progress .bar span { transition: none; } }
+
+.bilan { text-align: left; background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--accent);
+  border-radius: var(--radius); padding: 12px 16px; margin: 14px 0; max-width: 60ch; margin-inline: auto; }
+.bilan h4 { margin: 0 0 6px; font-size: .9rem; } .bilan p { margin: 0; line-height: 1.55; } .muted { color: var(--muted); }

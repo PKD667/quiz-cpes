@@ -1,5 +1,5 @@
 """Backend tests: python3 -m unittest server/test_app.py  (stdlib only, fake AI endpoint)."""
-import json, sys, tempfile, threading, unittest, urllib.request, urllib.error
+import json, math, sys, tempfile, zlib, threading, unittest, urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 
@@ -36,15 +36,34 @@ def good(**kw):
     return q
 
 
+def fake_embedding(text, dim=96):
+    """Character-trigram hashing: similar spellings -> similar vectors. Stands in for the router's embed model."""
+    t = f"  {text.lower()}  "
+    v = [0.0] * dim
+    for i in range(len(t) - 2):
+        v[zlib.crc32(t[i:i + 3].encode()) % dim] += 1.0
+    n = math.sqrt(sum(x * x for x in v)) or 1.0
+    return [x / n for x in v]
+
+
 class Fake(BaseHTTPRequestHandler):
-    reply = None; calls = 0
+    reply = None; calls = 0; embeds = 0; embed_fails = False; last_body = None
     gate = threading.Event()        # clear it to hold model replies back
 
     def log_message(self, *a): pass
 
     def do_POST(self):
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path.endswith("/embeddings"):
+            Fake.embeds += 1
+            if Fake.embed_fails:
+                self.send_response(500); self.end_headers(); return
+            texts = json.loads(raw)["input"]
+            body = json.dumps({"data": [{"index": i, "embedding": fake_embedding(t)} for i, t in enumerate(texts)]}).encode()
+            self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers()
+            self.wfile.write(body); return
         Fake.calls += 1
-        self.rfile.read(int(self.headers["Content-Length"]))
+        Fake.last_body = json.loads(raw)
         Fake.gate.wait(20)
         if Fake.reply is None:
             self.send_response(500); self.end_headers(); return
@@ -293,6 +312,97 @@ class RateLimited(unittest.TestCase):
         self.assertEqual([rl.take("a", now=0.0) for _ in range(5)], [True, True, True, False, False])
         self.assertTrue(rl.take("b", now=0.0), "another client is unaffected")
         self.assertTrue(rl.take("a", now=2.0), "tokens come back with time")
+
+
+INPUT_Q = {"type": "input", "prompt": "Quel phénomène cosmique est invoqué pour la crise de la fin du Crétacé ?",
+           "accept": ["impact de météorite"], "explanation": "Un impact de météorite à Chicxulub est la cause avancée.",
+           "evidence": {"quote": "Un cratère de plus de 100 km provoque des extinctions majeures", "page": 43}}
+NUM_Q = {"type": "input", "prompt": "À partir de quel diamètre un cratère provoque-t-il des extinctions majeures ?",
+         "accept": ["100 km"], "explanation": "Au-delà de 100 km, les extinctions sont majeures.",
+         "evidence": {"quote": "Un cratère de plus de 100 km provoque des extinctions majeures", "page": 43}}
+
+
+class Grading(Base):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.app.embedder = A.Embedder(f"http://127.0.0.1:{cls.ai.server_port}", "emb", ok=0.6, close=0.4)
+        cls.qs = [A.validate(dict(x), cls.topic) for x in (INPUT_Q, NUM_Q)]
+        cls.store.add(cls.topic, cls.qs)
+        cls.qid, cls.nid = cls.qs[0]["id"], cls.qs[1]["id"]
+
+    def grade(self, qid, answer):
+        code, r = self.post("/quiz/grade", {"topic": "abc123def456-01", "id": qid, "answer": answer})
+        self.assertEqual(code, 200, r); return r
+
+    def setUp(self):
+        Fake.embed_fails = False; Fake.embeds = 0
+
+    def test_exact_answer_needs_no_model(self):
+        r = self.grade(self.qid, "C'est un Impact de Météorite !")
+        self.assertTrue(r["ok"]); self.assertEqual(r["method"], "texte"); self.assertEqual(Fake.embeds, 0)
+
+    def test_close_meaning_is_accepted_by_the_embedding(self):
+        r = self.grade(self.qid, "un impact météoritique")
+        self.assertEqual(r["method"], "sens"); self.assertTrue(r["ok"], r); self.assertEqual(r["expected"], ["impact de météorite"])
+
+    def test_unrelated_answer_is_wrong_and_not_close(self):
+        r = self.grade(self.qid, "le volcanisme du Deccan")
+        self.assertFalse(r["ok"]); self.assertFalse(r["close"], r)
+
+    def test_numbers_are_not_blurred(self):
+        self.assertTrue(self.grade(self.nid, "plus de 100 kilomètres, soit 100 km")["ok"])
+        r = self.grade(self.nid, "environ 50 km")
+        self.assertFalse(r["ok"], r); self.assertEqual(r["score"], 0.0)
+
+    def test_embedding_down_falls_back_to_text_match(self):
+        Fake.embed_fails = True
+        r = self.grade(self.qid, "la chute d'un astéroïde, jamais vue avant")   # never embedded before: not in the cache
+        self.assertEqual((r["ok"], r["method"], r["score"]), (False, "texte", None))
+        self.assertTrue(self.grade(self.qid, "impact de météorite")["ok"])
+
+    def test_without_an_embedding_model_text_match_only(self):
+        keep, self.app.embedder = self.app.embedder, None
+        try:
+            self.assertEqual(self.grade(self.qid, "un impact météoritique")["method"], "texte")
+        finally:
+            self.app.embedder = keep
+
+    def test_bad_grade_requests(self):
+        t = "abc123def456-01"
+        for body, want in [({"topic": t, "id": self.qid, "answer": "   "}, 400), ({"topic": t, "id": self.qid, "answer": 5}, 400),
+                           ({"topic": t, "id": "nope", "answer": "x"}, 404), ({"topic": "zzz", "id": self.qid, "answer": "x"}, 404),
+                           ({"topic": t, "id": self.qid}, 400)]:
+            with self.subTest(body):
+                self.assertEqual(self.post("/quiz/grade", body)[0], want)
+
+
+class Verdict(Base):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.q = A.validate(dict(INPUT_Q), cls.topic); cls.store.add(cls.topic, [cls.q])
+
+    def test_paragraph_is_built_from_the_missed_questions(self):
+        Fake.reply = "Bravo pour cette série. Revois les impacts de météorites, surtout le seuil de 100 km (p.43). La prochaine fois, relis la fiche avant de commencer."
+        code, r = self.post("/quiz/verdict", {"items": [{"topic": "abc123def456-01", "id": self.q["id"], "ok": False}]})
+        self.assertEqual(code, 200); self.assertIn("100 km", r["text"])
+        sent = Fake.last_body["messages"][1]["content"]
+        self.assertIn("0 bonnes réponses sur 1", sent); self.assertIn("Un cratère de plus de 100 km", sent)
+        self.assertNotIn("response_format", Fake.last_body)
+
+    def test_markdown_is_stripped_and_length_capped(self):
+        Fake.reply = "**Bien joué** " + "mot " * 400
+        code, r = self.post("/quiz/verdict", {"items": [{"topic": "abc123def456-01", "id": self.q["id"], "ok": True}]})
+        self.assertEqual(code, 200); self.assertNotIn("*", r["text"]); self.assertLessEqual(len(r["text"]), 900)
+
+    def test_unusable_reply_and_bad_requests(self):
+        Fake.reply = "ok"
+        item = {"topic": "abc123def456-01", "id": self.q["id"], "ok": True}
+        self.assertEqual(self.post("/quiz/verdict", {"items": [item]})[0], 502)
+        self.assertEqual(self.post("/quiz/verdict", {"items": []})[0], 400)
+        self.assertEqual(self.post("/quiz/verdict", {"items": "x"})[0], 400)
+        self.assertEqual(self.post("/quiz/verdict", {"items": [{"topic": "abc123def456-01", "id": "nope", "ok": False}]})[0], 404)
 
 
 if __name__ == "__main__":

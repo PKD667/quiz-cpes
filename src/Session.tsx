@@ -13,7 +13,7 @@ function inputRight(q: Question, answer: string) {
   return (q.accept ?? []).some((x) => a.includes(` ${norm(x)} `))
 }
 
-type Verdict = { ok: boolean; missed: number; wrong: number }
+type Verdict = { ok: boolean; missed: number; wrong: number; close?: boolean; by?: "sens" | "texte" }
 
 function judge(q: Question, picked: number[], text: string): Verdict {
   if (q.type === "input") return { ok: inputRight(q, text), missed: 0, wrong: 0 }
@@ -33,6 +33,7 @@ const WAITING = [
 
 function feedback(q: Question, v: Verdict, i: number) {
   if (v.ok) return PRAISE[i % PRAISE.length]
+  if (q.type === "input" && v.close) return "Tu t'en approches, mais ce n'est pas assez précis."
   if (q.type === "multiple" && v.wrong === 0) return `Presque : il manquait ${v.missed} bonne${v.missed > 1 ? "s" : ""} réponse${v.missed > 1 ? "s" : ""}.`
   if (q.type === "multiple" && v.missed + v.wrong <= 1) return "Presque : une seule proposition à revoir."
   return "Pas tout à fait."
@@ -53,6 +54,8 @@ export function Session({ mode, onExit, onFiche }: Props) {
   const [wait, setWait] = useState(0)
   const [error, setError] = useState("")
   const [batchEnd, setBatchEnd] = useState(false)
+  const [checking, setChecking] = useState(false)
+  const [bilan, setBilan] = useState<"loading" | "failed" | string>("loading")
   const inputRef = useRef<HTMLInputElement>(null)
   const promptRef = useRef<HTMLHeadingElement>(null)
   const resultRef = useRef<HTMLDivElement>(null)
@@ -89,16 +92,38 @@ export function Session({ mode, onExit, onFiche }: Props) {
 
   const q = queue[i] as Question | undefined
   const multi = q?.type === "multiple"
-  const canCheck = q ? (q.type === "input" ? text.trim().length > 0 : picked.length > 0) : false
+  const canCheck = q ? (q.type === "input" ? text.trim().length > 0 : picked.length > 0) && !checking : false
   const correctSet = useMemo(() => new Set(q?.correct ?? []), [q])
 
-  const check = useCallback(() => {
+  const check = useCallback(async () => {
     if (!q || verdict !== null || !canCheck) return
-    const v = judge(q, picked, text)
+    let v: Verdict
+    if (q.type === "input") {
+      setChecking(true)
+      try {
+        const g = await api.grade(topicOf.current[q.id] ?? "", q.id, text)
+        v = { ok: g.ok, close: g.close, by: g.method, missed: 0, wrong: 0 }
+      } catch {
+        v = judge(q, picked, text)      // server unreachable: plain text match, the session goes on
+      } finally {
+        setChecking(false)
+      }
+    } else v = judge(q, picked, text)
     setVerdict(v)
     setLog((l) => [...l, { q, ok: v.ok }])
     record(q, topicOf.current[q.id] ?? "", v.ok)
   }, [q, verdict, canCheck, picked, text])
+
+  // End of a series: ask for the short "what to study" paragraph, keep a plain one if the model is unavailable.
+  useEffect(() => {
+    if (!batchEnd || !log.length) return
+    let live = true
+    setBilan("loading")
+    api.verdict(log.map((a) => ({ topic: topicOf.current[a.q.id] ?? "", id: a.q.id, ok: a.ok })))
+      .then((t) => live && setBilan(t))
+      .catch(() => live && setBilan("failed"))
+    return () => { live = false }
+  }, [batchEnd, log])
 
   const overrideRight = () => {
     if (!q || !verdict || verdict.ok) return
@@ -131,7 +156,7 @@ export function Session({ mode, onExit, onFiche }: Props) {
         if (!typingInQuiz && el.closest("button, a, summary, input, textarea")) return
         if (batchEnd || loading || error) return
         e.preventDefault()
-        if (verdict === null) check(); else next()
+        if (verdict === null) void check(); else next()
       } else if (!typingInQuiz && !el.closest("input, textarea") && /^[1-6]$/.test(e.key) && q?.options) {
         if (+e.key <= q.options.length) toggle(+e.key - 1)
       } else if (e.key === "Escape" && !el.closest("input, textarea")) onExit()
@@ -172,6 +197,13 @@ export function Session({ mode, onExit, onFiche }: Props) {
         <div className="done">
           <h3>{right === log.length ? "Sans faute !" : right * 2 >= log.length ? "Bien joué !" : "Continue, ça vient !"}</h3>
           <p className="big">{right} / {log.length}</p>
+          <div className="bilan" aria-live="polite">
+            <h4>Ton bilan</h4>
+            {bilan === "loading" && <p className="muted">Je prépare ton bilan…</p>}
+            {bilan === "failed" && <p>{right === log.length ? "Tout est juste : tu peux passer à un autre sujet."
+              : "Relis la fiche du sujet, en particulier les points ci-dessous, puis refais une série."}</p>}
+            {bilan !== "loading" && bilan !== "failed" && <p>{bilan}</p>}
+          </div>
           <p>{right === log.length ? "Toutes les réponses étaient bonnes." : "Les questions ratées reviendront en révision, au bon moment."}</p>
           {log.some((a) => !a.ok) && (
             <div className="missed">
@@ -224,13 +256,14 @@ export function Session({ mode, onExit, onFiche }: Props) {
 
           {verdict === null ? (
             <div className="row">
-              <button className="primary" onClick={check} disabled={!canCheck}>Valider</button>
+              <button className="primary" onClick={() => void check()} disabled={!canCheck}>{checking ? "Correction…" : "Valider"}</button>
               {!canCheck && <span className="hint">{q.type === "input" ? "Écris ta réponse, puis valide." : "Choisis une réponse (touches 1 à " + (q.options?.length ?? 4) + ")."}</span>}
             </div>
           ) : (
             <div className={`result ${verdict.ok ? "ok" : "ko"}`} ref={resultRef} tabIndex={-1} role="status">
               <strong>{feedback(q, verdict, i)}</strong>
               {q.type === "input" && !verdict.ok && <p>Réponse attendue : <b>{(q.accept ?? []).join(" / ")}</b></p>}
+              {q.type === "input" && verdict.by === "sens" && <p className="hint">Ta réponse a été comparée à la réponse attendue par le sens, pas mot à mot.</p>}
               <p className="expl"><Rich text={q.explanation} /></p>
               <blockquote className="evidence">
                 <span className="from">Dans ton cours</span>

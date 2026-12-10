@@ -20,3 +20,14 @@ export const questions = (topic: string, seen: string[], n = 5) =>
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ topic, n, seen }),
   }).then((d) => d.questions)
+
+const post = <T,>(path: string, body: unknown) =>
+  call<T>(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+
+export type Grade = { ok: boolean; close: boolean; score: number | null; method: "sens" | "texte"; expected: string[] }
+// Free-text answers are judged by the server (meaning first, text match as the fallback).
+export const grade = (topic: string, id: string, answer: string) => post<Grade>("/quiz/grade", { topic, id, answer })
+
+// A short paragraph on what to study, written from the questions that were missed.
+export const verdict = (items: { topic: string; id: string; ok: boolean }[]) =>
+  post<{ text: string }>("/quiz/verdict", { items }).then((d) => d.text)

@@ -7,6 +7,8 @@ Serves topic files and generates questions on demand through an OpenAI-compatibl
   GET  /quiz/health
   GET  /quiz/topics              course -> topics tree
   GET  /quiz/topics/<id>         the study file of one topic
+  POST /quiz/grade               {"topic", "id", "answer"} -> {ok, close, score, method, expected}
+  POST /quiz/verdict             {"items": [{"topic", "id", "ok"}]} -> {"text": short paragraph on what to study}
   POST /quiz/questions           {"topic": id, "n": 5, "seen": [question ids]} -> {"questions": [...]}
   GET  /*                        the built front end (QUIZ_STATIC), SPA fallback
 
@@ -15,9 +17,11 @@ Question (what the client receives):
    explanation, evidence: {quote, page}, figure?: sanitized <svg>}
 `prompt`, `options`, `explanation` may contain Markdown-lite and LaTeX ($..$, $$..$$).
 
-Config (env): QUIZ_TOPICS, QUIZ_DB, QUIZ_AI_URL (default USI_AI_URL), QUIZ_MODEL, QUIZ_STATIC, PORT.
+Config (env): QUIZ_TOPICS, QUIZ_DB, QUIZ_AI_URL (default USI_AI_URL), QUIZ_MODEL, QUIZ_STATIC, PORT,
+  QUIZ_EMBED_MODEL (+ QUIZ_EMBED_URL, QUIZ_EMBED_OK, QUIZ_EMBED_CLOSE): embedding model for grading free-text answers;
+  without it free-text answers are graded by text match only.
 """
-import hashlib, json, os, re, sqlite3, sys, threading, time, urllib.request, urllib.error
+import hashlib, json, math, os, re, sqlite3, sys, threading, time, unicodedata, urllib.request, urllib.error
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -287,10 +291,14 @@ class Generator:
     def __init__(self, url, model):
         self.url, self.model = url.rstrip("/"), model
         self.slots = threading.Semaphore(int(os.environ.get("QUIZ_CONCURRENCY", "1")))   # one GPU
+        self.verdict_slot = threading.Semaphore(2)    # short call: never queued behind long question generation
 
-    def call(self, messages):
-        body = json.dumps({"model": self.model, "messages": messages, "temperature": 0.6,
-                           "max_tokens": 4000, "response_format": {"type": "json_object"}}).encode()
+    def call(self, messages, plain=False):
+        req_body = {"model": self.model, "messages": messages, "temperature": 0.4 if plain else 0.6,
+                    "max_tokens": 500 if plain else 4000}
+        if not plain:
+            req_body["response_format"] = {"type": "json_object"}
+        body = json.dumps(req_body).encode()
         req = urllib.request.Request(self.url + "/v1/chat/completions", body, {"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=GEN_TIMEOUT) as r:
@@ -301,6 +309,21 @@ class Generator:
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             print(f"AI router unreachable: {e}", file=sys.stderr, flush=True)
             raise Upstream(MSG_MODEL_DOWN)
+
+    def verdict(self, right, total, missed, topics):
+        if not self.verdict_slot.acquire(timeout=5):
+            raise Busy(MSG_BUSY)
+        try:
+            raw = self.call([{"role": "system", "content": VERDICT_SYSTEM},
+                             {"role": "user", "content": VERDICT_USER.format(
+                                 right=right, total=total, topics=", ".join(topics) or "—",
+                                 missed="\n".join(missed) or "(aucune : tout était juste)")}], plain=True)
+        finally:
+            self.verdict_slot.release()
+        text = " ".join(raw.replace("*", "").replace("#", "").split())
+        if len(text) < 40:
+            raise Upstream(MSG_BAD_OUTPUT)
+        return text[:900]
 
     def questions(self, topic, n, avoid):
         if not self.slots.acquire(timeout=30):
@@ -332,10 +355,81 @@ class Generator:
         return good
 
 
+VERDICT_SYSTEM = ("Tu es un tuteur bienveillant qui aide un étudiant français à réviser. Tu écris en français, au tutoiement, "
+                  "sans markdown, sans liste, sans titre.")
+VERDICT_USER = """L'étudiant vient de finir une série de questions de révision.
+Résultat : {right} bonnes réponses sur {total}.
+Questions ratées (avec la phrase du cours qui donne la réponse) :
+{missed}
+Sujets travaillés : {topics}
+
+Écris UN SEUL paragraphe de 4 à 5 phrases courtes : un mot d'encouragement honnête, puis ce qu'il doit revoir en priorité \
+(nomme les notions et les pages des fiches), puis une conseil concret pour la prochaine séance. \
+N'invente rien qui ne figure pas dans les phrases du cours ci-dessus. Pas de liste, pas de titre."""
+
 MSG_BUSY = "Le serveur génère déjà des questions pour d'autres étudiants, réessaie dans un instant."
 MSG_MODEL_DOWN = "Le modèle de génération ne répond pas pour le moment, réessaie dans quelques minutes."
 MSG_BAD_OUTPUT = "Le modèle a donné une réponse inutilisable, réessaie."
+MSG_UNKNOWN_QUESTION = "Cette question n'existe plus, passe à la suivante."
 MSG_NO_QUESTION = "Aucune question valable n'a pu être générée pour ce sujet, réessaie."
+
+
+def words(s: str) -> str:
+    s = unicodedata.normalize("NFD", str(s).lower())
+    return " ".join(re.sub(r"[^\w\s]|_", " ", "".join(c for c in s if not unicodedata.combining(c))).split())
+
+
+def numbers(s: str) -> set:
+    return {n.replace(",", ".") for n in re.findall(r"\d+(?:[.,]\d+)?", s)}
+
+
+def text_match(accept, answer) -> bool:
+    """Right if the answer is, or contains as whole words, one accepted form."""
+    a = f" {words(answer)} "
+    return any(f" {words(x)} " in a for x in accept if words(x))
+
+
+class Embedder:
+    """Semantic grading of free-text answers through the router's /v1/embeddings (cosine similarity)."""
+
+    def __init__(self, url, model, ok=0.84, close=0.70):
+        self.url, self.model, self.ok, self.close = url.rstrip("/"), model, ok, close
+        self.cache, self.mu = {}, threading.Lock()
+
+    def vectors(self, texts):
+        need = [t for t in dict.fromkeys(texts) if t not in self.cache]
+        if need:
+            body = json.dumps({"model": self.model, "input": need}).encode()
+            req = urllib.request.Request(self.url + "/v1/embeddings", body, {"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    data = json.load(r)["data"]
+                vecs = [d["embedding"] for d in sorted(data, key=lambda d: d["index"])]
+                if len(vecs) != len(need) or not all(isinstance(v, list) and v for v in vecs):
+                    raise ValueError("bad embeddings payload")
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, TypeError) as e:
+                print(f"embedding router failed: {e}", file=sys.stderr, flush=True)
+                raise Upstream(MSG_EMBED_DOWN)
+            with self.mu:
+                if len(self.cache) > 4000:
+                    self.cache.clear()
+                for t, v in zip(need, vecs):
+                    n = math.sqrt(sum(x * x for x in v)) or 1.0
+                    self.cache[t] = [x / n for x in v]
+        return [self.cache[t] for t in texts]
+
+    def similarity(self, prompt, answer, accept):
+        """Best cosine between the answer and one accepted form (the answer alone: a shared question prefix
+        would lift every score and blur right from wrong). An accepted form that contains numbers is only matched by an answer that has the same numbers:
+        embeddings blur 0.5 and 5."""
+        cand = [x for x in accept if not numbers(x) or numbers(x) <= numbers(answer)]
+        if not cand:
+            return 0.0
+        vs = self.vectors([answer] + cand)
+        return max(sum(a * b for a, b in zip(vs[0], v)) for v in vs[1:])
+
+
+MSG_EMBED_DOWN = "Le modèle de correction ne répond pas ; la correction se fait par comparaison de texte."
 
 
 class Busy(Exception): ...
@@ -365,8 +459,9 @@ class RateLimit:
 
 
 class App:
-    def __init__(self, topics: Topics, store: Store, gen: Generator, static: Path | None, limit: RateLimit | None = None):
-        self.topics, self.store, self.gen, self.static = topics, store, gen, static
+    def __init__(self, topics: Topics, store: Store, gen: Generator, static: Path | None, limit: RateLimit | None = None,
+                 embedder: "Embedder | None" = None):
+        self.topics, self.store, self.gen, self.static, self.embedder = topics, store, gen, static, embedder
         self.limit = limit or RateLimit()
         self.topic_locks, self.mu, self.refilling = {}, threading.Lock(), set()
 
@@ -384,6 +479,58 @@ class App:
         for c in courses.values():
             c["topics"].sort(key=lambda x: (x["doc"], x["pages"][0]))
         return {"courses": sorted(courses.values(), key=lambda c: c["title"])}
+
+    def find(self, topic_id, qid):
+        t = self.topics.all().get(str(topic_id))
+        if not t:
+            raise NotFound(MSG_UNKNOWN_TOPIC)
+        q = next((q for q in self.store.pool(t) if q["id"] == qid), None)
+        if not q:
+            raise NotFound(MSG_UNKNOWN_QUESTION)
+        return t, q
+
+    def grade(self, req):
+        """Free-text answer: exact/whole-word match first, then semantic similarity. Returns what the UI needs."""
+        if not isinstance(req, dict) or not isinstance(req.get("answer"), str) or not isinstance(req.get("id"), str):
+            raise ValueError("bad grade request")
+        answer = req["answer"].strip()[:300]
+        if not answer:
+            raise ValueError("empty answer")
+        _, q = self.find(req.get("topic"), req["id"])
+        accept = q.get("accept") or []
+        if q.get("type") != "input" or not accept:
+            raise ValueError("not a free-text question")
+        out = {"expected": accept}
+        if text_match(accept, answer):
+            return {**out, "ok": True, "close": False, "score": 1.0, "method": "texte"}
+        if not self.embedder:
+            return {**out, "ok": False, "close": False, "score": None, "method": "texte"}
+        try:
+            sim = self.embedder.similarity(q["prompt"], answer, accept)
+        except Upstream:
+            return {**out, "ok": False, "close": False, "score": None, "method": "texte"}
+        return {**out, "ok": sim >= self.embedder.ok, "close": self.embedder.close <= sim < self.embedder.ok,
+                "score": round(sim, 3), "method": "sens"}
+
+    def verdict(self, req):
+        """A short paragraph on what to study, written from the questions the student missed."""
+        if not isinstance(req, dict) or not isinstance(req.get("items"), list):
+            raise ValueError("bad verdict request")
+        items = [x for x in req["items"][:30] if isinstance(x, dict)]
+        if not items:
+            raise ValueError("no items")
+        missed, topics, right = [], [], 0
+        for x in items:
+            t, q = self.find(x.get("topic"), x.get("id"))
+            if t["title"] not in topics:
+                topics.append(t["title"])
+            if x.get("ok") is True:
+                right += 1
+                continue
+            ev = q["evidence"]
+            page = f", p.{ev['page']}" if ev.get("page") is not None else ""
+            missed.append(f"- {q['prompt'][:200]} → cours ({t['title']}{page}) : « {ev['quote'][:240]} »")
+        return {"text": self.gen.verdict(right, len(items), missed, topics)}
 
     def questions(self, req):
         if not isinstance(req, dict):
@@ -513,7 +660,9 @@ def make_handler(app: App, trust_proxy: bool = False):
             return self.static(p)
 
         def do_POST(self):
-            if self.path.split("?")[0] != "/quiz/questions":
+            route = {"/quiz/questions": app.questions, "/quiz/grade": app.grade, "/quiz/verdict": app.verdict}.get(
+                self.path.split("?")[0])
+            if route is None:
                 return self.send(404, {"error": MSG_NOT_FOUND})
             try:
                 n = int(self.headers.get("Content-Length", ""))
@@ -527,7 +676,7 @@ def make_handler(app: App, trust_proxy: bool = False):
                 return self.send(400, {"error": MSG_BAD_REQUEST})
             if not app.limit.take(self.who()):
                 return self.send(429, {"error": MSG_RATE}, extra={"Retry-After": "10"})
-            self.api(lambda: app.questions(req))
+            self.api(lambda: route(req))
 
         def static(self, p):
             root = app.static
@@ -588,7 +737,11 @@ def main():
         sys.exit(f"no topic files under {topics}")
     store = Store(os.environ.get("QUIZ_DB", "quiz.sqlite"))
     store.purge_stale(ts.all())
-    app = App(ts, store, Generator(ai, model), static)
+    embed_model = os.environ.get("QUIZ_EMBED_MODEL")
+    embedder = (Embedder(os.environ.get("QUIZ_EMBED_URL") or ai, embed_model,
+                         ok=float(os.environ.get("QUIZ_EMBED_OK", "0.84")), close=float(os.environ.get("QUIZ_EMBED_CLOSE", "0.70")))
+                if embed_model else None)
+    app = App(ts, store, Generator(ai, model), static, embedder=embedder)
     port = int(os.environ.get("PORT", "8787"))
     srv = BoundedServer((os.environ.get("HOST", "127.0.0.1"), port),
                         make_handler(app, trust_proxy=os.environ.get("QUIZ_TRUST_PROXY") == "1"))

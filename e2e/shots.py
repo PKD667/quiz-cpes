@@ -110,6 +110,9 @@ def run(pw, name, viewport, scheme):
     shot("10-done")
     check("À revoir" in page.inner_text(".done"), f"{name}: end screen lists the missed question")
     check("5 nouvelles questions" in page.inner_text(".done"), f"{name}: end screen offers a new series")
+    page.wait_for_function("() => !document.querySelector('.bilan')?.innerText.includes('Je prépare')", timeout=120000)
+    bilan = page.inner_text(".bilan")
+    check(len(bilan) > 80 and "Ton bilan" in bilan, f"{name}: end screen shows a written verdict ({len(bilan)} chars)")
 
     # a real course topic, questions written by the real model (generated beforehand)
     page.goto(base + "/#/t/3d3731d13e3f-03/Crises")

@@ -25,3 +25,11 @@ Front end: `npm install && npm run dev` (proxies `/quiz` to :8787) or `npm run b
     python3 e2e/shots.py http://127.0.0.1:8787 shots           # real browser: assertions + screenshots
 
 `server/fixtures/topics/ode.md` is a maths fixture topic for those tests, not course content.
+
+## Grading free-text answers
+
+Set `QUIZ_EMBED_MODEL` (and `QUIZ_EMBED_URL` if it is not the same router as `QUIZ_AI_URL`) to grade short answers by meaning.
+Tune with `QUIZ_EMBED_OK` (default 0.84) and `QUIZ_EMBED_CLOSE` (0.70); measured on the fleet's `embed` model:
+paraphrase 0.91, near miss 0.74, related concept 0.70, unrelated 0.56. Limits: embeddings cannot tell
+near-opposites apart (mitose / méiose scores 0.71), so "almost" never counts as right, and the student can
+still press "J'avais juste".
