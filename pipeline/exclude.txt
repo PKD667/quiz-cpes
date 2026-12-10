@@ -1,0 +1,15 @@
+# Documents that are not course content: no topic is made from them.
+Informations générales
+Stages/
+Anglais/
+Ecoles d'ingénieurs
+Projet tutoré/(Introduction à LaTeX|Méthodologie)
+Barème|Bareme
+Planning|EDT
+Présentation_projet
+Plan_UE|APP_presentation
+Calendrier
+Organisation du cours
+Bibliographie\.pdf
+guide\.pdf
+\.remote-

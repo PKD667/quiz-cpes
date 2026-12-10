@@ -1,0 +1,600 @@
+#!/usr/bin/env python3
+"""quiz-cpes backend. Python stdlib only.
+
+Serves topic files and generates questions on demand through an OpenAI-compatible endpoint
+(the fleet AI router, USI_AI_URL). Questions are validated, then cached per topic content hash.
+
+  GET  /quiz/health
+  GET  /quiz/topics              course -> topics tree
+  GET  /quiz/topics/<id>         the study file of one topic
+  POST /quiz/questions           {"topic": id, "n": 5, "seen": [question ids]} -> {"questions": [...]}
+  GET  /*                        the built front end (QUIZ_STATIC), SPA fallback
+
+Question (what the client receives):
+  {id, type: single|multiple|input, prompt, options?, correct?: [index], accept?: [str],
+   explanation, evidence: {quote, page}, figure?: sanitized <svg>}
+`prompt`, `options`, `explanation` may contain Markdown-lite and LaTeX ($..$, $$..$$).
+
+Config (env): QUIZ_TOPICS, QUIZ_DB, QUIZ_AI_URL (default USI_AI_URL), QUIZ_MODEL, QUIZ_STATIC, PORT.
+"""
+import hashlib, json, os, re, sqlite3, sys, threading, time, urllib.request, urllib.error
+import xml.etree.ElementTree as ET
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+PROMPT_VERSION = "1"
+MAX_N = 10
+GEN_BATCH = 6
+SVG_MAX = 8000
+GEN_TIMEOUT = 240
+
+# ------------------------------------------------------------------ topics
+FM = re.compile(r"\A---\n(.*?)\n---\n", re.S)
+
+
+def parse_topic(path: Path):
+    text = path.read_text(encoding="utf-8")
+    m = FM.match(text)
+    if not m:
+        raise ValueError(f"{path}: no frontmatter")
+    meta = {}
+    for line in m.group(1).splitlines():
+        k, _, v = line.partition(":")
+        meta[k.strip()] = v.strip()
+    body = text[m.end():]
+    pages = json.loads(meta.get("pages", "[0,0]"))
+    return {
+        "id": meta["id"], "title": meta["title"].strip('"'), "course": meta["course"],
+        "source": meta["source"].strip('"'), "pages": pages,
+        "concepts": json.loads(meta.get("concepts", "[]")), "tokens_est": int(meta.get("tokens_est", 0)),
+        "body": body, "sha": hashlib.sha256(text.encode()).hexdigest()[:16],
+    }
+
+
+class Topics:
+    def __init__(self, root: Path):
+        self.root, self._cache, self._stamp = root, {}, None
+
+    def all(self):
+        files = sorted(self.root.rglob("*.md"))
+        stamp = [(str(f), f.stat().st_mtime_ns) for f in files]
+        if stamp != self._stamp:
+            fresh = {}
+            try:
+                for f in files:
+                    t = parse_topic(f)
+                    fresh[t["id"]] = t
+            except (ValueError, KeyError, OSError) as e:
+                if not self._cache:
+                    raise                        # at startup a malformed topic file is a loud refusal
+                print(f"topics: keeping the previous set, {e}", file=sys.stderr, flush=True)
+                return self._cache
+            self._cache, self._stamp = fresh, stamp      # one reference swap: readers never see a half-built dict
+        return self._cache
+
+
+# ------------------------------------------------------------------ figure sanitizer
+SVG_TAGS = {"svg", "g", "line", "rect", "circle", "ellipse", "path", "polyline", "polygon",
+            "text", "tspan", "defs", "marker", "title"}
+SVG_ATTRS = {"viewBox", "x", "y", "x1", "y1", "x2", "y2", "cx", "cy", "r", "rx", "ry", "width", "height",
+             "d", "points", "fill", "stroke", "stroke-width", "stroke-dasharray", "stroke-linecap",
+             "stroke-linejoin", "font-size", "font-weight", "font-style", "text-anchor",
+             "dominant-baseline", "font-family", "transform", "id", "marker-end", "marker-start", "markerWidth",
+             "markerHeight", "refX", "refY", "orient", "opacity", "fill-opacity", "xmlns", "preserveAspectRatio"}
+SAFE_VALUE = re.compile(r"[A-Za-z0-9 #.,%()\-+_]*\Z")     # no : ; / quotes, so no scheme, no style, no external url
+NUMERIC = re.compile(r"[-+0-9.,eE ]*\Z")
+NUMERIC_ATTRS = {"viewBox", "x", "y", "x1", "y1", "x2", "y2", "cx", "cy", "r", "rx", "ry", "width", "height", "points",
+                 "stroke-width", "stroke-dasharray", "font-size", "markerWidth", "markerHeight", "refX", "refY",
+                 "opacity", "fill-opacity"}
+FONT_FAMILY = re.compile(r"[A-Za-z ,\-]{1,60}\Z")
+URL_REF = re.compile(r"url\(\s*#[A-Za-z0-9_-]+\s*\)")
+SVG_NS = "{http://www.w3.org/2000/svg}"
+
+
+def sanitize_svg(src: str) -> str:
+    """Return a clean <svg> string or raise ValueError. Whitelist only; anything else refuses."""
+    if len(src) > SVG_MAX:
+        raise ValueError("svg too large")
+    root = ET.fromstring(src)                 # XML errors raise; entities/DTDs are not expanded by ET
+    if "<!" in src:
+        raise ValueError("svg may not contain DOCTYPE/CDATA/comments")
+    if root.tag not in ("svg", SVG_NS + "svg"):
+        raise ValueError("root must be svg")
+    if "viewBox" not in root.attrib:
+        raise ValueError("svg needs a viewBox")
+
+    uid = hashlib.sha256(src.encode()).hexdigest()[:6]
+    ids = {e.attrib["id"] for e in root.iter() if "id" in e.attrib}
+
+    def clean(el, depth=0):
+        if depth > 8:
+            raise ValueError("svg too deep")
+        tag = el.tag.replace(SVG_NS, "")
+        if tag not in SVG_TAGS:
+            raise ValueError(f"svg tag not allowed: {tag}")
+        el.tag = tag
+        for k in list(el.attrib):
+            v = el.attrib[k]
+            if k not in SVG_ATTRS:
+                raise ValueError(f"svg attribute not allowed: {k}")
+            v2 = URL_REF.sub("", v)
+            if k in NUMERIC_ATTRS and not NUMERIC.match(v):
+                raise ValueError(f"svg attribute {k} must be numeric")
+            if k == "stroke-dasharray" and len(re.split(r"[ ,]+", v.strip())) > 8:
+                raise ValueError("svg dasharray too long")
+            if k == "font-family" and not FONT_FAMILY.match(v):
+                raise ValueError("svg font-family not allowed")
+            if k != "font-family" and (not SAFE_VALUE.match(v2) or "url(" in v2.lower() or "javascript" in v.lower()):
+                raise ValueError(f"svg value not allowed in {k}")
+            if k == "id":                       # ids live in the page's DOM: namespace them, never let a figure clobber one
+                el.attrib[k] = f"fig{uid}-{v}"
+            elif "url(#" in v:
+                el.attrib[k] = URL_REF.sub(lambda m: f"url(#fig{uid}-{m.group(0)[5:-1].strip().lstrip('#')})", v)
+                if any(m.group(0)[5:-1].strip().lstrip("#") not in ids for m in URL_REF.finditer(v)):
+                    raise ValueError("svg references an unknown id")
+        if tag not in ("text", "tspan", "title") and (el.text or "").strip():
+            raise ValueError("stray text in svg")
+        for c in el:
+            clean(c, depth + 1)
+
+    clean(root)
+    root.attrib.pop("width", None); root.attrib.pop("height", None)
+    root.set("xmlns", "http://www.w3.org/2000/svg")
+    ET.register_namespace("", "http://www.w3.org/2000/svg")
+    return ET.tostring(root, encoding="unicode")
+
+
+# ------------------------------------------------------------------ question validation
+def norm(s: str) -> str:
+    """Comparison form for quotes: insensitive to list bullets, page markers, markdown, $ delimiters,
+    doubled backslashes (models re-escape LaTeX) and whitespace; sensitive to every word and symbol."""
+    s = re.sub(r"(?m)^\s*[-*]\s+", " ", s.lower())
+    s = re.sub(r"\(p\.\s*\d+(?:\s*[-–,]\s*\d+)*\)", "", s)
+    s = re.sub(r"\\+", lambda m: "\\", s)
+    return re.sub(r"[\s$*_`#>\[\]]+", "", s)
+
+
+def validate(q: dict, topic: dict):
+    """Return a clean question or raise ValueError naming the first problem."""
+    t = q.get("type")
+    if t not in ("single", "multiple", "input"):
+        raise ValueError(f"type {t!r}")
+    prompt = str(q.get("prompt", "")).strip()
+    expl = str(q.get("explanation", "")).strip()
+    if len(prompt) < 12 or not expl:
+        raise ValueError("prompt/explanation missing")
+    ev = q.get("evidence") or {}
+    quote = str(ev.get("quote", "")).strip()
+    nq = norm(quote)
+    if not 12 <= len(quote) <= 300 or len(re.sub(r"\W", "", nq)) < 15:
+        raise ValueError("evidence quote has no substance or is too long")
+    if nq not in norm(topic["body"]):
+        raise ValueError(f"evidence quote is not verbatim in the topic file: {quote[:90]!r}")
+    page = ev.get("page")
+    if isinstance(page, bool) or not (page is None or isinstance(page, int) or (isinstance(page, str) and len(page) <= 20)):
+        raise ValueError("evidence page must be an integer, a short string or null")
+    if len(prompt) > 700 or len(expl) > 900:
+        raise ValueError("prompt or explanation too long")
+    out = {"type": t, "prompt": prompt, "explanation": expl, "evidence": {"quote": quote, "page": page}}
+    if t in ("single", "multiple"):
+        opts = q.get("options")
+        if not isinstance(opts, list) or not 3 <= len(opts) <= 6 or not all(isinstance(o, str) and o.strip() for o in opts):
+            raise ValueError("options must be 3-6 non-empty strings")
+        if len({norm(o) for o in opts}) != len(opts):
+            raise ValueError("duplicate options")
+        if any(len(o) > 300 for o in opts):
+            raise ValueError("option too long")
+        c = q.get("correct")
+        if not isinstance(c, list) or not c or not all(type(i) is int and 0 <= i < len(opts) for i in c) \
+                or len(set(c)) != len(c):
+            raise ValueError("correct must be distinct valid indices")
+        np_ = norm(prompt)
+        if any(len(norm(opts[i])) >= 10 and norm(opts[i]) in np_ for i in c):
+            raise ValueError("a correct option is quoted in the question itself")
+        if t == "single" and len(c) != 1:
+            raise ValueError("single needs exactly one correct index")
+        if t == "multiple" and not 2 <= len(c) < len(opts):
+            raise ValueError("multiple needs 2..n-1 correct indices")
+        out.update(options=[o.strip() for o in opts], correct=sorted(c))
+    else:
+        acc = q.get("accept")
+        if not isinstance(acc, list) or not 1 <= len(acc) <= 20 or not all(isinstance(a, str) and 0 < len(a.strip()) <= 80 for a in acc):
+            raise ValueError("input needs 1-20 accepted answers of at most 80 characters")
+        out["accept"] = [a.strip() for a in acc]
+    fig = q.get("figure")
+    if fig and re.search(r"figure|sch[ée]ma|graphique|courbe|diagramme|ci-dessus|ci-dessous", prompt, re.I):
+        out["figure"] = sanitize_svg(str(fig))      # a bad figure rejects the question: the text refers to it
+    # a figure the question never mentions is decoration (small models add them for nothing): dropped
+    out["id"] = hashlib.sha256((topic["sha"] + norm(prompt)).encode()).hexdigest()[:12]
+    return out
+
+
+# ------------------------------------------------------------------ generation
+SYSTEM = """Tu écris des questions d'entraînement pour un étudiant en classe préparatoire scientifique (CPES, ENS), \
+à partir d'UNE fiche de cours. Tu réponds uniquement par un objet JSON. Tu n'utilises que le contenu de la fiche."""
+
+USER = """Fiche de cours (titre : {title}) :
+<<<
+{body}
+>>>
+
+Écris {n} questions variées en français, sans jamais recopier la bonne réponse dans l'énoncé : compréhension, application, piège classique, calcul ou lecture de figure \
+quand la fiche s'y prête. Mélange les types. Évite ces questions déjà posées :
+{avoid}
+
+Réponds par UN objet JSON : {{"questions":[ ... ]}}. Chaque question :
+- "type": "single" (une seule bonne réponse) | "multiple" (plusieurs bonnes réponses) | "input" (réponse courte)
+- "prompt": l'énoncé. Markdown léger (**gras**, *italique*, `code`) et mathématiques LaTeX entre $...$ (en ligne) \
+ou $$...$$ (affiché) sont autorisés. Pour une formule, écris du vrai LaTeX, par exemple $\\\\frac{{a}}{{b}}$ \
+(dans le JSON, chaque antislash est doublé).
+- "options": 3 à 6 propositions plausibles (single/multiple seulement), "correct": liste des indices (à partir de 0) des \
+bonnes propositions (single : un seul indice ; multiple : au moins 2 mais pas toutes)
+- "accept": pour "input", liste des formulations acceptées (courtes, en minuscules)
+- "explanation": 1 à 3 phrases qui expliquent pourquoi, sans répéter la réponse seule
+- "evidence": {{"quote": "<passage COPIÉ MOT POUR MOT de la fiche qui justifie la réponse, 12 à 200 caractères>", \
+"page": <numéro de page cité dans la fiche ou null>}}
+- "figure" (facultatif, quand un schéma aide vraiment) : un petit <svg> propre. Autorisé : svg avec viewBox, \
+g, line, rect, circle, ellipse, path, polyline, polygon, text, defs, marker ; attributs de dessin usuels. \
+Pas de script, pas de style, pas de lien externe. Largeur utile 300 à 400, texte lisible (font-size 12 ou plus). \
+La figure doit être cohérente avec l'énoncé. Si tu n'es pas sûr de la dessiner correctement, n'en mets pas."""
+
+
+MAX_POOL = 200
+
+
+class Store:
+    def __init__(self, path):
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.lock = threading.Lock()
+        with self.lock:
+            self.db.execute("""CREATE TABLE IF NOT EXISTS q (
+                id TEXT PRIMARY KEY, topic TEXT NOT NULL, sha TEXT NOT NULL, ver TEXT NOT NULL,
+                json TEXT NOT NULL, ts REAL NOT NULL)""")
+            self.db.execute("CREATE INDEX IF NOT EXISTS q_topic ON q(topic, sha, ver)")
+            self.db.commit()
+
+    def pool(self, topic):
+        with self.lock:
+            rows = self.db.execute("SELECT json FROM q WHERE topic=? AND sha=? AND ver=? ORDER BY ts LIMIT ?",
+                                   (topic["id"], topic["sha"], PROMPT_VERSION, MAX_POOL)).fetchall()
+        return [json.loads(r[0]) for r in rows]
+
+    def add(self, topic, qs):
+        with self.lock:
+            for q in qs:
+                self.db.execute("INSERT OR IGNORE INTO q VALUES (?,?,?,?,?,?)",
+                                (q["id"], topic["id"], topic["sha"], PROMPT_VERSION, json.dumps(q, ensure_ascii=False), time.time()))
+            self.db.execute("""DELETE FROM q WHERE topic=? AND sha=? AND ver=? AND id NOT IN
+                               (SELECT id FROM q WHERE topic=? AND sha=? AND ver=? ORDER BY ts DESC LIMIT ?)""",
+                            (topic["id"], topic["sha"], PROMPT_VERSION, topic["id"], topic["sha"], PROMPT_VERSION, MAX_POOL))
+            self.db.commit()
+
+    def counts(self):
+        with self.lock:
+            return dict(self.db.execute("SELECT topic, COUNT(*) FROM q WHERE ver=? GROUP BY topic", (PROMPT_VERSION,)))
+
+    def purge_stale(self, topics):
+        """Questions of topic files that changed or vanished are deleted, not kept around."""
+        live = {(t["id"], t["sha"]) for t in topics.values()}
+        with self.lock:
+            for tid, sha, ver in self.db.execute("SELECT DISTINCT topic, sha, ver FROM q").fetchall():
+                if (tid, sha) not in live or ver != PROMPT_VERSION:
+                    self.db.execute("DELETE FROM q WHERE topic=? AND sha=? AND ver=?", (tid, sha, ver))
+            self.db.commit()
+
+
+class Generator:
+    def __init__(self, url, model):
+        self.url, self.model = url.rstrip("/"), model
+        self.slots = threading.Semaphore(int(os.environ.get("QUIZ_CONCURRENCY", "1")))   # one GPU
+
+    def call(self, messages):
+        body = json.dumps({"model": self.model, "messages": messages, "temperature": 0.6,
+                           "max_tokens": 4000, "response_format": {"type": "json_object"}}).encode()
+        req = urllib.request.Request(self.url + "/v1/chat/completions", body, {"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=GEN_TIMEOUT) as r:
+                return json.load(r)["choices"][0]["message"]["content"]
+        except urllib.error.HTTPError as e:
+            print(f"AI router answered {e.code}: {e.read()[:200]!r}", file=sys.stderr, flush=True)
+            raise Upstream(MSG_MODEL_DOWN)
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            print(f"AI router unreachable: {e}", file=sys.stderr, flush=True)
+            raise Upstream(MSG_MODEL_DOWN)
+
+    def questions(self, topic, n, avoid):
+        if not self.slots.acquire(timeout=30):
+            raise Busy(MSG_BUSY)
+        try:
+            msg = [{"role": "system", "content": SYSTEM},
+                   {"role": "user", "content": USER.format(title=topic["title"], body=topic["body"], n=n,
+                                                           avoid="\n".join(f"- {a[:100]}" for a in avoid[-12:]) or "(aucune)")}]
+            raw = self.call(msg)
+        finally:
+            self.slots.release()
+        i = raw.find("{")
+        try:
+            if i < 0:
+                raise ValueError("no JSON object")
+            items = json.JSONDecoder().raw_decode(raw[i:])[0]["questions"]
+            if not isinstance(items, list):
+                raise ValueError("questions is not a list")
+        except (ValueError, KeyError, TypeError, RecursionError) as e:
+            print(f"model output unusable: {e}", file=sys.stderr, flush=True)
+            raise Upstream(MSG_BAD_OUTPUT)
+        good, rejected = [], []
+        for q in items:
+            try:
+                good.append(validate(q, topic))
+            except (ValueError, ET.ParseError, AttributeError, TypeError, KeyError) as e:
+                rejected.append(str(e))
+        print(f"gen {topic['id']}: {len(good)} ok, {len(rejected)} rejected {rejected[:4]}", file=sys.stderr, flush=True)
+        return good
+
+
+MSG_BUSY = "Le serveur génère déjà des questions pour d'autres étudiants, réessaie dans un instant."
+MSG_MODEL_DOWN = "Le modèle de génération ne répond pas pour le moment, réessaie dans quelques minutes."
+MSG_BAD_OUTPUT = "Le modèle a donné une réponse inutilisable, réessaie."
+MSG_NO_QUESTION = "Aucune question valable n'a pu être générée pour ce sujet, réessaie."
+
+
+class Busy(Exception): ...
+class Upstream(Exception): ...
+class TooMany(Exception): ...
+
+
+# ------------------------------------------------------------------ http
+class NotFound(Exception): ...
+
+
+class RateLimit:
+    """Token bucket per client: question generation costs GPU time and the site is public."""
+    def __init__(self, per_minute=20, burst=8):
+        self.rate, self.burst, self.b, self.mu = per_minute / 60.0, burst, {}, threading.Lock()
+
+    def take(self, who, now=None):
+        now = time.monotonic() if now is None else now
+        with self.mu:
+            tokens, t0 = self.b.get(who, (self.burst, now))
+            tokens = min(self.burst, tokens + (now - t0) * self.rate)
+            ok = tokens >= 1
+            self.b[who] = (tokens - 1 if ok else tokens, now)
+            if len(self.b) > 5000:                      # forget idle clients
+                self.b = {k: v for k, v in self.b.items() if now - v[1] < 600}
+            return ok
+
+
+class App:
+    def __init__(self, topics: Topics, store: Store, gen: Generator, static: Path | None, limit: RateLimit | None = None):
+        self.topics, self.store, self.gen, self.static = topics, store, gen, static
+        self.limit = limit or RateLimit()
+        self.topic_locks, self.mu, self.refilling = {}, threading.Lock(), set()
+
+    def lock_for(self, tid):
+        with self.mu:
+            return self.topic_locks.setdefault(tid, threading.Lock())
+
+    def tree(self):
+        counts = self.store.counts()
+        courses = {}
+        for t in self.topics.all().values():
+            c = courses.setdefault(t["course"], {"id": t["course"], "title": t["source"].split("/")[0], "topics": []})
+            c["topics"].append({"id": t["id"], "title": t["title"], "concepts": t["concepts"], "pages": t["pages"],
+                                "tokens": t["tokens_est"], "questions": counts.get(t["id"], 0), "doc": t["source"]})
+        for c in courses.values():
+            c["topics"].sort(key=lambda x: (x["doc"], x["pages"][0]))
+        return {"courses": sorted(courses.values(), key=lambda c: c["title"])}
+
+    def questions(self, req):
+        if not isinstance(req, dict):
+            raise ValueError("body must be an object")
+        t = self.topics.all().get(str(req.get("topic")))
+        if not t:
+            raise NotFound(MSG_UNKNOWN_TOPIC)
+        n = max(1, min(int(req.get("n", 5)), MAX_N))
+        seen = {x for x in (req.get("seen") or [])[:2000] if isinstance(x, str)}
+        pool = self.store.pool(t)
+        fresh = [q for q in pool if q["id"] not in seen]
+        if not fresh:                       # nothing to serve: the caller waits for one generation
+            lock = self.lock_for(t["id"])
+            if not lock.acquire(timeout=GEN_TIMEOUT + 30):
+                raise Busy(MSG_BUSY)
+            try:
+                pool = self.store.pool(t)
+                fresh = [q for q in pool if q["id"] not in seen]
+                if not fresh:
+                    self.top_up(t)
+                    pool = self.store.pool(t)
+                    fresh = [q for q in pool if q["id"] not in seen]
+            finally:
+                lock.release()
+            if not fresh:
+                raise Upstream(MSG_NO_QUESTION)
+        elif len(fresh) < 2 * n:            # cached questions go out at once; refill in the background
+            with self.mu:
+                start = t["id"] not in self.refilling
+                self.refilling.add(t["id"])
+            if start:
+                threading.Thread(target=self.refill, args=(t,), daemon=True).start()
+        return {"questions": fresh[:n], "pool": len(pool)}
+
+    def top_up(self, t):
+        pool = self.store.pool(t)
+        new = self.gen.questions(t, GEN_BATCH, [q["prompt"] for q in pool])
+        known = {q["id"] for q in pool}
+        self.store.add(t, [q for q in new if q["id"] not in known])
+
+    def refill(self, t):
+        lock = self.lock_for(t["id"])
+        try:
+            if lock.acquire(blocking=False):    # else a generation for this topic is already running
+                try:
+                    self.top_up(t)
+                except (Upstream, Busy) as e:
+                    print(f"refill {t['id']} failed: {e}", file=sys.stderr, flush=True)   # nobody is waiting on it
+                finally:
+                    lock.release()
+        finally:
+            with self.mu:
+                self.refilling.discard(t["id"])
+
+
+MSG_UNKNOWN_TOPIC = "Sujet inconnu."
+MSG_BAD_REQUEST = "Requête invalide."
+MSG_NOT_FOUND = "Page introuvable."
+MSG_TOO_BIG = "Requête trop volumineuse."
+MSG_RATE = "Trop de demandes : patiente un instant avant de relancer."
+MSG_INTERNAL = "Erreur interne du serveur."
+MAX_BODY = 20_000
+
+
+def make_handler(app: App, trust_proxy: bool = False):
+    class H(BaseHTTPRequestHandler):
+        server_version = "quiz"
+        timeout = 15                          # a client that stalls is dropped, it does not hold a thread forever
+
+        def log_message(self, fmt, *a):
+            print(self.address_string(), fmt % a, file=sys.stderr, flush=True)
+
+        def who(self):
+            if trust_proxy and self.headers.get("X-Real-IP"):
+                return self.headers["X-Real-IP"].strip()[:64]
+            return self.client_address[0]
+
+        def send(self, code, obj=None, raw=None, ctype="application/json", extra=None):
+            data = raw if raw is not None else json.dumps(obj, ensure_ascii=False).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", ctype + ("; charset=utf-8" if ctype.startswith("text") or ctype.endswith("json") else ""))
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy",
+                             "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                             "font-src 'self'; connect-src 'self'; object-src 'none'; form-action 'none'; "
+                             "frame-ancestors 'none'; base-uri 'none'")
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def api(self, fn):
+            try:
+                self.send(200, fn())
+            except NotFound as e:
+                self.send(404, {"error": str(e)})
+            except Busy as e:
+                self.send(503, {"error": str(e)}, extra={"Retry-After": "10"})
+            except TooMany as e:
+                self.send(429, {"error": str(e)}, extra={"Retry-After": "10"})
+            except Upstream as e:
+                self.send(502, {"error": str(e)})
+            except (ValueError, TypeError, KeyError, OverflowError, RecursionError) as e:
+                print(f"bad request: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+                self.send(400, {"error": MSG_BAD_REQUEST})
+            except Exception as e:                # nothing leaks to the browser, everything lands in the log
+                import traceback
+                traceback.print_exc()
+                self.send(500, {"error": MSG_INTERNAL})
+
+        def do_GET(self):
+            p = self.path.split("?")[0]
+            if p == "/quiz/health":
+                return self.api(lambda: {"ok": True, "topics": len(app.topics.all())})
+            if p == "/quiz/topics":
+                return self.api(app.tree)
+            if p.startswith("/quiz/topics/"):
+                def one():
+                    t = app.topics.all().get(p.rsplit("/", 1)[1])
+                    if not t:
+                        raise NotFound(MSG_UNKNOWN_TOPIC)
+                    return {k: t[k] for k in ("id", "title", "source", "pages", "concepts", "body")}
+                return self.api(one)
+            if p.startswith("/quiz/"):
+                return self.send(404, {"error": MSG_NOT_FOUND})
+            return self.static(p)
+
+        def do_POST(self):
+            if self.path.split("?")[0] != "/quiz/questions":
+                return self.send(404, {"error": MSG_NOT_FOUND})
+            try:
+                n = int(self.headers.get("Content-Length", ""))
+            except ValueError:
+                return self.send(400, {"error": MSG_BAD_REQUEST})
+            if not 0 <= n <= MAX_BODY:
+                return self.send(413 if n > MAX_BODY else 400, {"error": MSG_TOO_BIG if n > MAX_BODY else MSG_BAD_REQUEST})
+            try:
+                req = json.loads(self.rfile.read(n) or b"{}")
+            except (ValueError, RecursionError):
+                return self.send(400, {"error": MSG_BAD_REQUEST})
+            if not app.limit.take(self.who()):
+                return self.send(429, {"error": MSG_RATE}, extra={"Retry-After": "10"})
+            self.api(lambda: app.questions(req))
+
+        def static(self, p):
+            root = app.static
+            if not root:
+                return self.send(404, {"error": MSG_NOT_FOUND})
+            try:
+                f = (root / p.lstrip("/")).resolve()
+            except (ValueError, OSError):
+                return self.send(400, {"error": MSG_BAD_REQUEST})
+            if root.resolve() not in f.parents and f != root.resolve():
+                return self.send(403, {"error": MSG_NOT_FOUND})
+            if not f.is_file():
+                f = root / "index.html"          # SPA fallback
+            if not f.is_file():
+                return self.send(404, {"error": MSG_NOT_FOUND})
+            types = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml",
+                     ".woff2": "font/woff2", ".woff": "font/woff", ".ttf": "font/ttf", ".jpeg": "image/jpeg",
+                     ".png": "image/png", ".json": "application/json", ".ico": "image/x-icon"}
+            cache = "public, max-age=31536000, immutable" if "/assets/" in str(f) else "no-cache"
+            self.send(200, raw=f.read_bytes(), ctype=types.get(f.suffix, "application/octet-stream"),
+                      extra={"Cache-Control": cache})
+    return H
+
+
+class BoundedServer(ThreadingHTTPServer):
+    """Threaded, but never more than MAX_CONN handlers at once: the rest are refused, not queued without bound."""
+    daemon_threads = True
+    MAX_CONN = 64
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.slots = threading.BoundedSemaphore(self.MAX_CONN)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+
+def main():
+    topics = Path(os.environ.get("QUIZ_TOPICS", "topics"))
+    ai = os.environ.get("QUIZ_AI_URL") or os.environ.get("USI_AI_URL")
+    if not ai:
+        sys.exit("QUIZ_AI_URL (or USI_AI_URL) is not set: question generation has no backend")
+    model = os.environ.get("QUIZ_MODEL")
+    if not model:
+        sys.exit("QUIZ_MODEL is not set: name the chat model the AI router should use")
+    static = Path(os.environ["QUIZ_STATIC"]) if os.environ.get("QUIZ_STATIC") else None
+    ts = Topics(topics)
+    if not ts.all():
+        sys.exit(f"no topic files under {topics}")
+    store = Store(os.environ.get("QUIZ_DB", "quiz.sqlite"))
+    store.purge_stale(ts.all())
+    app = App(ts, store, Generator(ai, model), static)
+    port = int(os.environ.get("PORT", "8787"))
+    srv = BoundedServer((os.environ.get("HOST", "127.0.0.1"), port),
+                        make_handler(app, trust_proxy=os.environ.get("QUIZ_TRUST_PROXY") == "1"))
+    print(f"quiz on :{port}, {len(ts.all())} topics, model {model} via {ai}", file=sys.stderr, flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

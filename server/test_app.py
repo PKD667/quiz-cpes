@@ -1,0 +1,299 @@
+"""Backend tests: python3 -m unittest server/test_app.py  (stdlib only, fake AI endpoint)."""
+import json, sys, tempfile, threading, unittest, urllib.request, urllib.error
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+import app as A
+
+TOPIC = """---
+id: abc123def456-01
+title: "Crises et météorites"
+course: s5-bio
+source: "S5 Bio/Cours/crises.pdf"
+pages: [36, 44]
+tokens_est: 900
+concepts: ["astroblème", "Raup 1992"]
+worker: x
+reviewed_by: haiku-5.5
+---
+
+# Crises et météorites
+
+## Faits
+- Un cratère de plus de 100 km provoque des extinctions majeures (p.43).
+- La relation taux d'extinction et diamètre vient de Raup, 1992 (p.43).
+"""
+SVG = '<svg viewBox="0 0 100 50"><line x1="0" y1="50" x2="100" y2="0" stroke="black"/><text x="5" y="10" font-size="12">y = x</text></svg>'
+
+
+def good(**kw):
+    q = {"type": "single", "prompt": "Quel diamètre de cratère donne des extinctions majeures ?",
+         "options": ["moins de 25 km", "60 km", "plus de 100 km"], "correct": [2],
+         "explanation": "Au-delà de 100 km, les extinctions sont majeures.",
+         "evidence": {"quote": "Un cratère de plus de 100 km provoque des extinctions majeures", "page": 43}}
+    q.update(kw)
+    return q
+
+
+class Fake(BaseHTTPRequestHandler):
+    reply = None; calls = 0
+    gate = threading.Event()        # clear it to hold model replies back
+
+    def log_message(self, *a): pass
+
+    def do_POST(self):
+        Fake.calls += 1
+        self.rfile.read(int(self.headers["Content-Length"]))
+        Fake.gate.wait(20)
+        if Fake.reply is None:
+            self.send_response(500); self.end_headers(); return
+        body = json.dumps({"choices": [{"message": {"content": Fake.reply}}]}).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers()
+        self.wfile.write(body)
+
+
+class Base(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        d = Path(cls.tmp.name)
+        (d / "t").mkdir(); (d / "t" / "a.md").write_text(TOPIC)
+        cls.ai = HTTPServer(("127.0.0.1", 0), Fake)
+        threading.Thread(target=cls.ai.serve_forever, daemon=True).start()
+        ts = A.Topics(d / "t")
+        cls.topic = ts.all()["abc123def456-01"]
+        cls.store = A.Store(str(d / "q.sqlite"))
+        cls.app = A.App(ts, cls.store, A.Generator(f"http://127.0.0.1:{cls.ai.server_port}", "m"), None,
+                        A.RateLimit(per_minute=100000, burst=100000))
+        cls.http = ThreadingHTTPServer(("127.0.0.1", 0), A.make_handler(cls.app))
+        threading.Thread(target=cls.http.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.http.server_port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.ai.shutdown(); cls.http.shutdown(); cls.tmp.cleanup()
+
+    def post(self, path, obj):
+        r = urllib.request.Request(self.base + path, json.dumps(obj).encode(), {"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(r) as x:
+                return x.status, json.load(x)
+        except urllib.error.HTTPError as e:
+            return e.code, json.load(e)
+
+
+class Sanitizer(unittest.TestCase):
+    def test_ids_are_namespaced_and_references_follow(self):
+        s = ('<svg viewBox="0 0 100 50"><defs><marker id="a" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">'
+             '<path d="M0,0 L6,3 L0,6 z" fill="black"/></marker></defs>'
+             '<line x1="5" y1="25" x2="90" y2="25" stroke="black" marker-end="url(#a)"/></svg>')
+        out = A.sanitize_svg(s)
+        import re as _re
+        mid = _re.search(r'<marker[^>]* id="([^"]+)"', out).group(1)
+        self.assertNotEqual(mid, "a"); self.assertIn(f"url(#{mid})", out)
+
+    def test_dangling_reference_and_loose_numbers_refused(self):
+        for bad in ['<svg viewBox="0 0 9 9"><line x1="0" y1="0" x2="9" y2="9" marker-end="url(#nope)"/></svg>',
+                    '<svg viewBox="0 0 9 9"><rect x="abc" y="0" width="1" height="1"/></svg>',
+                    '<svg viewBox="0 0 9 9"><line x1="0" y1="0" x2="9" y2="9" stroke-dasharray="1,1,1,1,1,1,1,1,1,1"/></svg>',
+                    '<svg viewBox="0 0 9 9"><text font-family="expression(alert(1))">x</text></svg>']:
+            with self.subTest(bad[:50]), self.assertRaises(ValueError):
+                A.sanitize_svg(bad)
+
+    def test_accepts_plain_figure(self):
+        out = A.sanitize_svg(SVG)
+        self.assertIn("<line", out); self.assertIn('xmlns="http://www.w3.org/2000/svg"', out)
+
+    def test_refuses_everything_active(self):
+        bad = [
+            '<svg viewBox="0 0 1 1"><script>alert(1)</script></svg>',
+            '<svg viewBox="0 0 1 1" onload="alert(1)"/>',
+            '<svg viewBox="0 0 1 1"><a href="javascript:alert(1)"><text>x</text></a></svg>',
+            '<svg viewBox="0 0 1 1"><image href="http://evil/x.png"/></svg>',
+            '<svg viewBox="0 0 1 1"><rect style="fill:url(http://evil)" width="1" height="1"/></svg>',
+            '<svg viewBox="0 0 1 1"><rect fill="url(http://evil/x)" width="1" height="1"/></svg>',
+            '<svg viewBox="0 0 1 1"><foreignObject><div/></foreignObject></svg>',
+            '<svg><rect width="1" height="1"/></svg>',                       # no viewBox
+            '<!DOCTYPE svg [<!ENTITY a "b">]><svg viewBox="0 0 1 1"/>',
+            '<div viewBox="0 0 1 1"/>',
+            "<svg viewBox=\"0 0 1 1\">" + "<g>" * 12 + "</g>" * 12 + "</svg>",
+            "<svg viewBox=\"0 0 1 1\"><text>" + "x" * 9000 + "</text></svg>",
+        ]
+        for s in bad:
+            with self.subTest(s=s[:60]):
+                with self.assertRaises((ValueError, A.ET.ParseError)):
+                    A.sanitize_svg(s)
+
+    def test_marker_arrow_ok(self):
+        s = ('<svg viewBox="0 0 100 50"><defs><marker id="a" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">'
+             '<path d="M0,0 L6,3 L0,6 z" fill="black"/></marker></defs>'
+             '<line x1="5" y1="25" x2="90" y2="25" stroke="black" marker-end="url(#a)"/></svg>')
+        self.assertIn("marker-end", A.sanitize_svg(s))
+
+
+class Validation(Base):
+    def test_good_question_gets_stable_id(self):
+        a, b = A.validate(good(), self.topic), A.validate(good(), self.topic)
+        self.assertEqual(a["id"], b["id"]); self.assertEqual(a["correct"], [2])
+
+    def test_rejections(self):
+        cases = {
+            "evidence not verbatim": good(evidence={"quote": "Un cratère de 5 km détruit tout sur Terre", "page": 1}),
+            "evidence missing": good(evidence={}),
+            "index out of range": good(correct=[7]),
+            "single with two answers": good(correct=[0, 1]),
+            "duplicate options": good(options=["a b", "a b", "plus de 100 km"]),
+            "too few options": good(options=["a", "b"], correct=[0]),
+            "no explanation": good(explanation=""),
+            "bad type": good(type="essay"),
+            "multiple with all correct": good(type="multiple", correct=[0, 1, 2]),
+            "bad figure": good(prompt="Sur la figure ci-dessous, quel diamètre donne des extinctions majeures ?", figure='<svg viewBox="0 0 1 1"><script/></svg>'),
+        }
+        for name, q in cases.items():
+            with self.subTest(name), self.assertRaises((ValueError, TypeError, A.ET.ParseError)):
+                A.validate(q, self.topic)
+
+    def test_quote_tolerates_escaping_bullets_and_page_markers_but_not_words(self):
+        spans = good(evidence={"quote": "Les points d'équilibre sont les solutions de $f(y)=0$ : ici $y^*=0$ et $y^*=K$ (p.2). Un équilibre $y^*$ est stable", "page": 2})
+        t = {**self.topic, "body": "- Les points d'équilibre sont les solutions de $f(y)=0$ : ici $y^*=0$ et $y^*=K$ (p.2).\n- Un équilibre $y^*$ est stable si $f'(y^*)<0$ (p.3).\n- Portrait $y\\mapsto f(y)$ parabole"}
+        A.validate(spans, t)                                        # crosses a bullet and a page marker
+        A.validate(good(evidence={"quote": "Portrait $y\\\\mapsto f(y)$ parabole", "page": 3}), t)   # doubled backslash
+        with self.assertRaises(ValueError):                         # one word changed: still refused
+            A.validate(good(evidence={"quote": "Les points d'équilibre sont les solutions de $f(y)=1$ : ici", "page": 2}), t)
+
+    def test_figure_without_mention_is_dropped_not_served(self):
+        q = A.validate(good(figure=SVG), self.topic)                # prompt does not mention a figure
+        self.assertNotIn("figure", q)
+        q = A.validate(good(prompt="Sur la figure ci-dessous, quel diamètre donne des extinctions majeures ?", figure=SVG), self.topic)
+        self.assertIn("<svg", q["figure"])
+
+    def test_hostile_llm_output_is_refused(self):
+        for name, q in {
+            "bool index": good(correct=[True]),
+            "empty-after-normalisation quote": good(evidence={"quote": "$$$$$$$$$$$$$$", "page": 1}),
+            "page is an object": good(evidence={"quote": "Un cratère de plus de 100 km provoque des extinctions majeures", "page": {"x": 1}}),
+            "huge prompt": good(prompt="Quelle est la réponse ? " + "x" * 800),
+            "answer quoted in the question": good(prompt="Le cours dit : « plus de 100 km ». Quel diamètre donne des extinctions majeures ?"),
+            "too many accepted answers": {"type": "input", "prompt": "Quelle loi donne la relation ?", "accept": ["a"] * 30,
+                                          "explanation": "C'est ainsi.", "evidence": good()["evidence"]},
+        }.items():
+            with self.subTest(name), self.assertRaises((ValueError, TypeError)):
+                A.validate(q, self.topic)
+
+    def test_input_and_figure_and_latex_kept(self):
+        q = A.validate({"type": "input", "prompt": "Quelle loi donne $E = mc^2$ ? Voir figure.",
+                        "accept": ["raup"], "explanation": "C'est Raup.", "figure": SVG,
+                        "evidence": {"quote": "vient de Raup, 1992", "page": 43}}, self.topic)
+        self.assertIn("$E = mc^2$", q["prompt"]); self.assertIn("<svg", q["figure"])
+
+
+class Api(Base):
+    def setUp(self):
+        Fake.calls = 0; Fake.gate.set()
+        with self.store.lock:
+            self.store.db.execute("DELETE FROM q"); self.store.db.commit()
+
+    def test_tree_and_topic(self):
+        with urllib.request.urlopen(self.base + "/quiz/topics") as r:
+            tree = json.load(r)
+        t = tree["courses"][0]["topics"][0]
+        self.assertEqual(t["id"], "abc123def456-01"); self.assertEqual(tree["courses"][0]["title"], "S5 Bio")
+        with urllib.request.urlopen(self.base + "/quiz/topics/abc123def456-01") as r:
+            self.assertIn("extinctions majeures", json.load(r)["body"])
+
+    def test_generate_cache_and_seen(self):
+        qs = [good(prompt=f"Question numéro {i} sur le diamètre des cratères ?") for i in range(6)]
+        Fake.reply = json.dumps({"questions": qs})
+        code, r = self.post("/quiz/questions", {"topic": "abc123def456-01", "n": 3})
+        self.assertEqual(code, 200); self.assertEqual(len(r["questions"]), 3); self.assertEqual(Fake.calls, 1)
+        seen = [q["id"] for q in r["questions"]]
+        code, r2 = self.post("/quiz/questions", {"topic": "abc123def456-01", "n": 3, "seen": seen})
+        self.assertEqual(code, 200)
+        self.assertFalse(set(seen) & {q["id"] for q in r2["questions"]})
+
+    def test_cached_questions_are_not_held_up_by_a_running_generation(self):
+        import time
+        Fake.reply = json.dumps({"questions": [good(prompt=f"Question numéro {i} sur les cratères ?") for i in range(6)]})
+        self.post("/quiz/questions", {"topic": "abc123def456-01", "n": 2})      # fills the pool (6)
+        Fake.gate.clear()                                                        # model now hangs
+        t0 = time.time()
+        code, r = self.post("/quiz/questions", {"topic": "abc123def456-01", "n": 5, "seen": []})   # 6 < 2*5: triggers a refill
+        self.assertEqual(code, 200); self.assertEqual(len(r["questions"]), 5)
+        code, r = self.post("/quiz/questions", {"topic": "abc123def456-01", "n": 5, "seen": []})   # refill still stuck on the gate
+        self.assertEqual(code, 200)
+        self.assertLess(time.time() - t0, 5, "cached questions must come back while the model is busy")
+        Fake.gate.set()
+
+    def test_invalid_questions_are_dropped_not_served(self):
+        Fake.reply = json.dumps({"questions": [good(evidence={"quote": "texte inventé par le modèle", "page": 1})] * 3})
+        code, r = self.post("/quiz/questions", {"topic": "abc123def456-01", "n": 2})
+        self.assertEqual(code, 502); self.assertIn("Aucune question valable", r["error"])
+
+    def test_model_down_is_loud(self):
+        Fake.reply = None
+        code, r = self.post("/quiz/questions", {"topic": "abc123def456-01", "n": 2})
+        self.assertEqual(code, 502); self.assertIn("ne répond pas", r["error"])
+        self.assertNotIn("127.0.0.1", r["error"], "router details must not reach the browser")
+
+    def test_garbage_model_output(self):
+        Fake.reply = "Désolé, je ne peux pas."
+        code, r = self.post("/quiz/questions", {"topic": "abc123def456-01"})
+        self.assertEqual(code, 502)
+
+    def test_hostile_requests(self):
+        import http.client
+        host, port = self.base[7:].split(":")
+        for hdr, want in [("-5", 400), ("abc", 400), ("99999999", 413)]:
+            c = http.client.HTTPConnection(host, int(port), timeout=5)
+            c.putrequest("POST", "/quiz/questions"); c.putheader("Content-Length", hdr); c.endheaders()
+            self.assertEqual(c.getresponse().status, want, hdr); c.close()
+        c = http.client.HTTPConnection(host, int(port), timeout=5)
+        c.request("POST", "/quiz/questions", body=b"[" * 15000, headers={"Content-Type": "application/json"})
+        self.assertEqual(c.getresponse().status, 400); c.close()
+        self.assertEqual(self.post("/quiz/questions", ["not", "an", "object"])[0], 400)
+        self.assertEqual(self.post("/quiz/questions", {"topic": "abc123def456-01", "n": float("inf")})[0], 400)
+
+    def test_internal_errors_do_not_leak_and_do_not_drop_the_connection(self):
+        real = self.app.questions
+        self.app.questions = lambda req: (_ for _ in ()).throw(RuntimeError("secret path /root/x"))
+        try:
+            code, r = self.post("/quiz/questions", {"topic": "abc123def456-01"})
+        finally:
+            self.app.questions = real
+        self.assertEqual(code, 500); self.assertNotIn("secret", r["error"]); self.assertIn("Erreur interne", r["error"])
+
+    def test_only_one_refill_runs_per_topic(self):
+        import time
+        Fake.reply = json.dumps({"questions": [good(prompt=f"Question numéro {i} sur les cratères ?") for i in range(6)]})
+        self.post("/quiz/questions", {"topic": "abc123def456-01", "n": 2})          # fills the pool, 1 model call
+        Fake.gate.clear()
+        for _ in range(6):
+            self.post("/quiz/questions", {"topic": "abc123def456-01", "n": 5})      # each would start a refill
+        Fake.gate.set(); time.sleep(1.0)
+        self.assertLessEqual(Fake.calls, 2, f"expected 1 fill + at most 1 refill, saw {Fake.calls}")
+
+    def test_bad_requests(self):
+        self.assertEqual(self.post("/quiz/questions", {"topic": "nope"})[0], 404)
+        self.assertEqual(self.post("/quiz/questions", {"topic": "abc123def456-01", "n": "x"})[0], 400)
+        self.assertEqual(self.post("/quiz/nothing", {})[0], 404)
+
+    def test_stale_questions_purged_when_topic_changes(self):
+        Fake.reply = json.dumps({"questions": [good()]})
+        self.post("/quiz/questions", {"topic": "abc123def456-01", "n": 1})
+        self.assertEqual(self.store.counts().get("abc123def456-01"), 1)
+        changed = {"abc123def456-01": {**self.topic, "sha": "different"}}
+        self.store.purge_stale(changed)
+        self.assertEqual(self.store.counts().get("abc123def456-01", 0), 0)
+
+
+class RateLimited(unittest.TestCase):
+    def test_burst_then_429_then_recovery(self):
+        rl = A.RateLimit(per_minute=60, burst=3)
+        self.assertEqual([rl.take("a", now=0.0) for _ in range(5)], [True, True, True, False, False])
+        self.assertTrue(rl.take("b", now=0.0), "another client is unaffected")
+        self.assertTrue(rl.take("a", now=2.0), "tokens come back with time")
+
+
+if __name__ == "__main__":
+    unittest.main()

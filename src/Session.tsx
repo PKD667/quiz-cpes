@@ -1,0 +1,254 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import * as api from "./api"
+import { amend, due, record, seenIds, setLast } from "./store"
+import { Figure, Rich } from "./rich"
+import type { Question } from "./types"
+
+const norm = (s: string) =>
+  s.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^\p{L}\p{N}\s]/gu, " ").replace(/\s+/g, " ").trim()
+
+// Short answers: right when it equals an accepted form, or contains one as whole words.
+function inputRight(q: Question, answer: string) {
+  const a = ` ${norm(answer)} `
+  return (q.accept ?? []).some((x) => a.includes(` ${norm(x)} `))
+}
+
+type Verdict = { ok: boolean; missed: number; wrong: number }
+
+function judge(q: Question, picked: number[], text: string): Verdict {
+  if (q.type === "input") return { ok: inputRight(q, text), missed: 0, wrong: 0 }
+  const c = q.correct ?? []
+  const missed = c.filter((i) => !picked.includes(i)).length
+  const wrong = picked.filter((i) => !c.includes(i)).length
+  return { ok: missed === 0 && wrong === 0, missed, wrong }
+}
+
+const PRAISE = ["Bravo !", "Exact !", "C'est ça !", "Bien joué !", "Parfait !"]
+const WAITING = [
+  "Je relis ta fiche de cours…",
+  "J'écris des questions à partir de ton cours…",
+  "Je vérifie que chaque question s'appuie sur une phrase de la fiche…",
+  "Encore un instant, les bonnes questions prennent un peu de temps…",
+]
+
+function feedback(q: Question, v: Verdict, i: number) {
+  if (v.ok) return PRAISE[i % PRAISE.length]
+  if (q.type === "multiple" && v.wrong === 0) return `Presque : il manquait ${v.missed} bonne${v.missed > 1 ? "s" : ""} réponse${v.missed > 1 ? "s" : ""}.`
+  if (q.type === "multiple" && v.missed + v.wrong <= 1) return "Presque : une seule proposition à revoir."
+  return "Pas tout à fait."
+}
+
+type Props = { mode: { topic: string; title: string } | "review"; onExit: () => void; onFiche: (id: string) => void }
+type Answered = { q: Question; ok: boolean }
+
+export function Session({ mode, onExit, onFiche }: Props) {
+  const topic = mode === "review" ? null : mode.topic
+  const [queue, setQueue] = useState<Question[]>([])
+  const [i, setI] = useState(0)
+  const [picked, setPicked] = useState<number[]>([])
+  const [text, setText] = useState("")
+  const [verdict, setVerdict] = useState<null | Verdict>(null)
+  const [log, setLog] = useState<Answered[]>([])
+  const [loading, setLoading] = useState(true)
+  const [wait, setWait] = useState(0)
+  const [error, setError] = useState("")
+  const [batchEnd, setBatchEnd] = useState(false)
+  const inputRef = useRef<HTMLInputElement>(null)
+  const promptRef = useRef<HTMLHeadingElement>(null)
+  const resultRef = useRef<HTMLDivElement>(null)
+  const topicOf = useRef<Record<string, string>>({})
+
+  const load = useCallback(async () => {
+    setLoading(true); setError(""); setBatchEnd(false); setWait(0)
+    try {
+      let qs: Question[]
+      if (topic) {
+        qs = await api.questions(topic, seenIds(topic), 5)
+        qs.forEach((q) => (topicOf.current[q.id] = topic))
+      } else {
+        const cs = due().slice(0, 15)
+        cs.forEach((c) => (topicOf.current[c.q.id] = c.topic))
+        qs = cs.map((c) => c.q)
+        if (!qs.length) throw new Error("Rien à réviser pour le moment : reviens demain, ou entraîne-toi sur un sujet.")
+      }
+      setQueue(qs); setI(0); setPicked([]); setText(""); setVerdict(null); setLog([])
+    } catch (e) {
+      setError((e as Error).message)
+    } finally {
+      setLoading(false)
+    }
+  }, [topic])
+
+  useEffect(() => { void load() }, [load])
+  useEffect(() => { if (mode !== "review") setLast(mode.topic, mode.title) }, [mode])
+  useEffect(() => {
+    if (!loading) return
+    const t = setInterval(() => setWait((w) => w + 1), 6000)
+    return () => clearInterval(t)
+  }, [loading])
+
+  const q = queue[i] as Question | undefined
+  const multi = q?.type === "multiple"
+  const canCheck = q ? (q.type === "input" ? text.trim().length > 0 : picked.length > 0) : false
+  const correctSet = useMemo(() => new Set(q?.correct ?? []), [q])
+
+  const check = useCallback(() => {
+    if (!q || verdict !== null || !canCheck) return
+    const v = judge(q, picked, text)
+    setVerdict(v)
+    setLog((l) => [...l, { q, ok: v.ok }])
+    record(q, topicOf.current[q.id] ?? "", v.ok)
+  }, [q, verdict, canCheck, picked, text])
+
+  const overrideRight = () => {
+    if (!q || !verdict || verdict.ok) return
+    setVerdict({ ok: true, missed: 0, wrong: 0 })
+    setLog((l) => l.map((a, k) => (k === l.length - 1 ? { ...a, ok: true } : a)))
+    amend(q, topicOf.current[q.id] ?? "")
+  }
+
+  const next = useCallback(() => {
+    if (i + 1 < queue.length) { setI(i + 1); setPicked([]); setText(""); setVerdict(null) }
+    else setBatchEnd(true)
+  }, [i, queue.length])
+
+  const toggle = useCallback((k: number) => {
+    if (verdict !== null || !q) return
+    setPicked((p) => (q.type === "single" ? [k] : p.includes(k) ? p.filter((x) => x !== k) : [...p, k]))
+  }, [verdict, q])
+
+  // Focus follows the flow: new question -> its prompt, answer checked -> the result.
+  useEffect(() => { if (!loading && q && verdict === null) q.type === "input" ? inputRef.current?.focus() : promptRef.current?.focus() }, [q, loading, verdict])
+  useEffect(() => { if (verdict) { resultRef.current?.focus(); resultRef.current?.scrollIntoView({ block: "nearest", behavior: "smooth" }) } }, [verdict])
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return
+      const el = e.target as HTMLElement
+      const typingInQuiz = el === inputRef.current
+      if (e.key === "Enter") {
+        // a focused button/link keeps its own Enter; the global shortcut is for the rest of the page
+        if (!typingInQuiz && el.closest("button, a, summary, input, textarea")) return
+        if (batchEnd || loading || error) return
+        e.preventDefault()
+        if (verdict === null) check(); else next()
+      } else if (!typingInQuiz && !el.closest("input, textarea") && /^[1-6]$/.test(e.key) && q?.options) {
+        if (+e.key <= q.options.length) toggle(+e.key - 1)
+      } else if (e.key === "Escape" && !el.closest("input, textarea")) onExit()
+    }
+    window.addEventListener("keydown", onKey)
+    return () => window.removeEventListener("keydown", onKey)
+  }, [check, next, toggle, verdict, batchEnd, loading, error, q, onExit])
+
+  const title = mode === "review" ? "Révision du jour" : mode.title
+  const right = log.filter((a) => a.ok).length
+
+  return (
+    <section className="session">
+      <header className="session-head">
+        <button className="ghost" onClick={onExit}>← Sujets</button>
+        <h2>{title}</h2>
+      </header>
+
+      {loading && (
+        <div className="loading" role="status">
+          <div className="spinner" />
+          <p>{topic ? WAITING[Math.min(wait, WAITING.length - 1)] : "Chargement…"}</p>
+          {topic && <small>La première série prend environ une à deux minutes ; les suivantes sont presque instantanées.</small>}
+        </div>
+      )}
+
+      {!loading && error && (
+        <div className="error" role="alert">
+          <p>{error}</p>
+          <div className="row">
+            {topic && <button onClick={() => void load()}>Réessayer</button>}
+            <button className="ghost" onClick={onExit}>Retour aux sujets</button>
+          </div>
+        </div>
+      )}
+
+      {!loading && !error && batchEnd && (
+        <div className="done">
+          <h3>{right === log.length ? "Sans faute !" : right * 2 >= log.length ? "Bien joué !" : "Continue, ça vient !"}</h3>
+          <p className="big">{right} / {log.length}</p>
+          <p>{right === log.length ? "Toutes les réponses étaient bonnes." : "Les questions ratées reviendront en révision, au bon moment."}</p>
+          {log.some((a) => !a.ok) && (
+            <div className="missed">
+              <h4>À revoir</h4>
+              <ul>{log.filter((a) => !a.ok).map((a) => <li key={a.q.id}><Rich text={a.q.prompt} /></li>)}</ul>
+            </div>
+          )}
+          <div className="row">
+            {topic && <button className="primary" onClick={() => void load()}>5 nouvelles questions</button>}
+            {topic && <button onClick={() => onFiche(topic)}>Relire la fiche</button>}
+            <button className="ghost" onClick={onExit}>Retour aux sujets</button>
+          </div>
+        </div>
+      )}
+
+      {!loading && !error && !batchEnd && q && (
+        <article className="card">
+          <div className="progress" role="progressbar" aria-valuemin={1} aria-valuemax={queue.length} aria-valuenow={i + 1}
+            aria-label={`Question ${i + 1} sur ${queue.length}`}>
+            <div className="bar"><span style={{ width: `${((i + (verdict ? 1 : 0)) / queue.length) * 100}%` }} /></div>
+            <span className="count">Question {i + 1} sur {queue.length}{log.length > 0 && <> · {right} bonne{right > 1 ? "s" : ""} réponse{right > 1 ? "s" : ""}</>}</span>
+          </div>
+          {q.type !== "single" && <p className="hint">{multi ? "Plusieurs réponses sont possibles." : "Réponse courte : quelques mots suffisent."}</p>}
+          <h3 className="prompt" id="prompt" tabIndex={-1} ref={promptRef}><Rich text={q.prompt} /></h3>
+          {q.figure && <Figure svg={q.figure} />}
+
+          {q.options && (
+            <div className="options" role="group" aria-labelledby="prompt">
+              {q.options.map((o, k) => {
+                const sel = picked.includes(k)
+                const good = verdict !== null && correctSet.has(k)
+                const bad = verdict !== null && sel && !correctSet.has(k)
+                const cls = ["option", multi ? "multi" : "single", sel && "sel", good && "good", bad && "bad", verdict !== null && "locked"].filter(Boolean).join(" ")
+                return (
+                  <button key={k} className={cls} onClick={() => toggle(k)} aria-pressed={sel} aria-disabled={verdict !== null}>
+                    <span className="mark" aria-hidden="true">{good ? "✓" : bad ? "✗" : sel ? (multi ? "✓" : "●") : ""}</span>
+                    <span className="label"><Rich text={o} /></span>
+                    <kbd aria-hidden="true">{k + 1}</kbd>
+                    {verdict !== null && <span className="sr-only">{good ? (sel ? "Bonne réponse, que tu as choisie." : "Bonne réponse, que tu as manquée.") : bad ? "Réponse fausse, que tu as choisie." : ""}</span>}
+                  </button>
+                )
+              })}
+            </div>
+          )}
+
+          {q.type === "input" && (
+            <input ref={inputRef} className="text-input" value={text} onChange={(e) => setText(e.target.value)}
+              placeholder="Écris ta réponse ici" aria-label="Ta réponse" readOnly={verdict !== null} autoComplete="off" />
+          )}
+
+          {verdict === null ? (
+            <div className="row">
+              <button className="primary" onClick={check} disabled={!canCheck}>Valider</button>
+              {!canCheck && <span className="hint">{q.type === "input" ? "Écris ta réponse, puis valide." : "Choisis une réponse (touches 1 à " + (q.options?.length ?? 4) + ")."}</span>}
+            </div>
+          ) : (
+            <div className={`result ${verdict.ok ? "ok" : "ko"}`} ref={resultRef} tabIndex={-1} role="status">
+              <strong>{feedback(q, verdict, i)}</strong>
+              {q.type === "input" && !verdict.ok && <p>Réponse attendue : <b>{(q.accept ?? []).join(" / ")}</b></p>}
+              <p className="expl"><Rich text={q.explanation} /></p>
+              <blockquote className="evidence">
+                <span className="from">Dans ton cours</span>
+                « <Rich text={q.evidence.quote} /> »
+                <footer>
+                  {q.evidence.page != null && <>p.{q.evidence.page}{" · "}</>}
+                  {topicOf.current[q.id] && <button className="link" onClick={() => onFiche(topicOf.current[q.id])}>relire la fiche</button>}
+                </footer>
+              </blockquote>
+              <div className="row">
+                <button className="primary" onClick={next}>{i + 1 < queue.length ? "Question suivante" : "Voir mon score"}</button>
+                {q.type === "input" && !verdict.ok && <button onClick={overrideRight}>J'avais juste</button>}
+              </div>
+            </div>
+          )}
+          <p className="keys" aria-hidden="true">Astuce : <kbd>1</kbd>–<kbd>6</kbd> pour choisir, <kbd>↵</kbd> pour valider, <kbd>Échap</kbd> pour quitter.</p>
+        </article>
+      )}
+    </section>
+  )
+}

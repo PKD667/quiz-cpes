@@ -96,11 +96,23 @@ def ladder(models, prompt, files=(), cwd=".", check=None, tries=2):
     raise RuntimeError(" | ".join(errs[-4:]))
 
 
+def excluded():
+    """pipeline/exclude.txt: one regex per line (# comments). Administrative documents never become topics."""
+    f = Path(__file__).with_name("exclude.txt")
+    pats = [l.strip() for l in f.read_text().splitlines() if l.strip() and not l.startswith("#")] if f.exists() else []
+    return re.compile("|".join(f"(?:{p})" for p in pats)) if pats else None
+
+
 def docs(build: Path, only=""):
+    """Documents of the corpus, `only` being a regex on the path. Excluded ones are skipped."""
+    ex, sel = excluded(), re.compile(only) if only else None
     for m in sorted(build.glob("*/meta.json")):
         meta = json.loads(m.read_text())
-        if only in meta["rel"]:
-            yield m.parent, meta
+        if ex and ex.search(meta["rel"]):
+            continue
+        if sel and not sel.search(meta["rel"]):
+            continue
+        yield m.parent, meta
 
 
 # ---------------- see ----------------
@@ -167,7 +179,8 @@ def cmd_plan(a):
         prompt = (f"Voici un document de cours de {n} pages (fichier joint, pages marquées '## p.N'). "
                   f"Découpe-le en sujets d'étude cohérents : chacun couvre un intervalle contigu de pages, "
                   f"environ 5 à 20 pages, un seul concept central, de sorte que sa version condensée tienne "
-                  f"en {TARGET_TOKENS} tokens. Les intervalles couvrent TOUTES les pages 1..{n} sans trou ni "
+                  f"en {TARGET_TOKENS} tokens. Les titres et les concepts sont rédigés EN FRANÇAIS (jamais en anglais, "
+                  f"même si le cours cite des termes anglais). Les intervalles couvrent TOUTES les pages 1..{n} sans trou ni "
                   f"recouvrement (pages administratives/titre incluses dans le sujet voisin). Réponds par "
                   f'UN SEUL JSON, sans texte autour : {{"topics":[{{"title":"...","first":1,"last":9,'
                   f'"concepts":["..."]}}]}}')
@@ -177,6 +190,7 @@ def cmd_plan(a):
                 t = j["topics"]; pos = 1
                 for x in t:
                     if not str(x.get("title", "")).strip(): return f"topic without title: {x}"
+                    if english(x["title"]): return f"title not in French: {x['title']!r}"
                     if x["first"] != pos or x["last"] < x["first"]: return f"range break at {x}"
                     pos = x["last"] + 1
                 return None if pos == n + 1 else f"covers to {pos-1}, doc has {n}"
@@ -190,6 +204,22 @@ def cmd_plan(a):
         plan["model"] = m
         write(f, json.dumps(plan, ensure_ascii=False, indent=1))
         print("plan ok", meta["rel"], len(plan["topics"]), "topics", m, flush=True)
+
+
+EN_WORDS = {"the", "and", "of", "with", "for", "to", "from", "between", "current", "course", "state", "overview",
+            "introduction to", "foundations", "basics", "analysis", "model", "models"}
+
+
+FR_WORDS = {"de", "du", "des", "la", "le", "les", "et", "en", "un", "une", "au", "aux", "sur", "par", "pour",
+            "dans", "ou", "d", "l", "à", "entre", "avec", "sans", "vers"}
+
+
+def english(title: str) -> bool:
+    """True when a title is evidently English: English-only words and no French function word."""
+    w = re.findall(r"[a-zà-ÿ]+", title.lower())
+    en = sum(1 for x in w if x in EN_WORDS or x.endswith(("ity", "ing", "ics")))
+    fr = sum(1 for x in w if x in FR_WORDS) + (1 if re.search(r"[éèêàâôùûçî]", title.lower()) else 0)
+    return en >= 2 or (en >= 1 and fr == 0)
 
 
 def topic_id(meta, i):

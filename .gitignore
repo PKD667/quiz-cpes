@@ -30,3 +30,5 @@ dist-ssr
 # generated ENS course graph: course material, not published without a decision
 /graph/
 /build/
+__pycache__/
+*.pyc

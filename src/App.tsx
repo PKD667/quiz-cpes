@@ -1,243 +1,168 @@
-import  { useState, ChangeEvent, useEffect } from 'react'
-import './App.css'
+import { Component, useEffect, useMemo, useState, type ReactNode } from "react"
+import * as api from "./api"
+import { Session } from "./Session"
+import { Doc } from "./rich"
+import { getLast, saveFailed, topicStats, totals } from "./store"
+import type { Course, Fiche, TopicInfo } from "./types"
 
-export type Question = {
-    id: number
-    type: "single" | "multiple" | "marked" | "input"
-    question: string
-    options?: string[]
-    answer: string
-    selected?: string | string[]
+type View = { k: "home" } | { k: "quiz"; topic: string; title: string } | { k: "review" } | { k: "fiche"; id: string }
+
+const ICONS: [RegExp, string][] = [
+  [/bio|vivant|sant|biodiv/i, "🧬"], [/stat|maths|math|learning/i, "📐"], [/info|R\b|algo|mod[ée]lisation/i, "💻"],
+  [/phys|chim/i, "⚛️"], [/g[ée]o|terre/i, "🌍"],
+]
+const iconFor = (title: string) => ICONS.find(([re]) => re.test(title))?.[1] ?? "📚"
+
+class Boundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false }
+  static getDerivedStateFromError() { return { failed: true } }
+  componentDidCatch(e: unknown) { console.error("render failed", e) }
+  render() {
+    return this.state.failed ? (
+      <div className="error" role="alert">
+        <p>Quelque chose s'est mal passé à l'affichage de cette page.</p>
+        <button onClick={() => { location.hash = "#/"; this.setState({ failed: false }) }}>Retour à l'accueil</button>
+      </div>
+    ) : this.props.children
+  }
 }
 
-function Quiz() {
-    const [questionsPool, setQuestionsPool] = useState<Question[]>([])
-    const [currentIndex, setCurrentIndex] = useState(0)
-    const [currentQuestion, setCurrentQuestion] = useState<Question>({} as Question)
-    const [result, setResult] = useState<string>("")
-    const [isLoading, setIsLoading] = useState<boolean>(false)
-    const [error, setError] = useState<string>("")
-
-    const maxRetries = 3
-
-    const fetchQuestions = async (retries = maxRetries) => {
-        setIsLoading(true)
-        setError("")
-        try {
-            // get the list of files
-            const files: any[] = await fetch('https://api.unsuspicious.org/quiz/files')
-                .then(response => response.json())
-            
-            // choose a random file
-            const randomFile = files[Math.floor(Math.random() * files.length)]
-
-            const response = await fetch('https://api.unsuspicious.org/quiz/questions/', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({ file: randomFile }),
-            })
-            const data = await response.json()
-
-            // Ensure data is treated as an array:
-            const questions = Array.isArray(data) ? data : [data]
-
-            if (questions.length > 0) {
-                setQuestionsPool(questions)
-                setCurrentIndex(0)
-                setCurrentQuestion(questions[0])
-            } else {
-                setError("No questions available")
-            }
-        } catch (err) {
-            console.error('Error fetching questions:', err)
-            if (retries > 0) {
-                console.warn(`Retrying API call. Attempts left: ${retries}`)
-                await fetchQuestions(retries - 1)
-                return
-            } else {
-                setError("Error fetching questions. Please try again.")
-            }
-        } finally {
-            setIsLoading(false)
-        }
-    }
-
-    useEffect(() => {
-        fetchQuestions()
-    }, [])
-
-    const handleNextQuestion = () => {
-        if (currentIndex + 1 < questionsPool.length) {
-            const newIndex = currentIndex + 1
-            setCurrentIndex(newIndex)
-            setCurrentQuestion(questionsPool[newIndex])
-        } else {
-            fetchQuestions()
-        }
-        setResult("")
-    }
-
-    const handleSingleChoice = (option: string) => {
-        setCurrentQuestion((prev) => ({ ...prev, selected: option }))
-    }
-
-    const handleMultipleChoice = (option: string) => {
-        setCurrentQuestion((prev) => {
-            const selectedOptions = Array.isArray(prev.selected) ? prev.selected : []
-            if (selectedOptions.includes(option)) {
-                return { ...prev, selected: selectedOptions.filter((opt) => opt !== option) }
-            } else {
-                return { ...prev, selected: [...selectedOptions, option] }
-            }
-        })
-    }
-
-    const handleInputChange = (e: ChangeEvent<HTMLInputElement>) => {
-        const value = e.target.value
-        setCurrentQuestion((prev) => ({ ...prev, selected: value }))
-    }
-
-    const handleCheckAnswer = () => {
-        const correctAnswer = currentQuestion.answer;
-        let isCorrect = false;
-    
-        if (currentQuestion.type === "single") {
-            isCorrect = currentQuestion.selected === correctAnswer;
-        } else if (currentQuestion.type === "multiple" || currentQuestion.type === "marked") {
-            const selectedArr = Array.isArray(currentQuestion.selected)
-                ? currentQuestion.selected
-                : [];
-            const correctArr = correctAnswer.split(",").map((s) => s.trim()).sort();
-            isCorrect =
-                selectedArr.length === correctArr.length &&
-                selectedArr.sort().join() === correctArr.join();
-        } else if (currentQuestion.type === "input") {
-            const normalize = (str: string) => {
-                // Advanced normalization for better matching
-                return str
-                    .toLowerCase()
-                    .normalize("NFD").replace(/[\u0300-\u036f]/g, "") // Remove diacritics
-                    .replace(/[^\w\s]/g, ' ') // Replace punctuation with spaces
-                    .replace(/\s+/g, ' ')      // Collapse multiple spaces
-                    .trim()
-                    .split(' ')                // Split into words
-                    .filter(word => word);      // Remove empty strings
-            };
-    
-            const userResponse = (currentQuestion.selected as string) || '';
-            const correctNormalized = normalize(correctAnswer);
-            const userNormalized = normalize(userResponse);
-    
-            // Check if all required words are present, allowing extra words
-            const allRequiredWordsPresent = correctNormalized.every(word => 
-                userNormalized.includes(word)
-            );
-    
-            // Optional: Check for exact match if answer contains special markers
-            const exactMatch = userNormalized.join(' ') === correctNormalized.join(' ');
-    
-            // Use either matching strategy based on presence of special marker
-            isCorrect = correctAnswer.includes('*') 
-                ? exactMatch
-                : allRequiredWordsPresent;
-        }
-    
-        setResult(isCorrect ? "Right" : `Wrong - Correct answer: ${correctAnswer}`);
-    };
-
-    const renderOptions = (q: Question) => {
-        if (q.type === "single") {
-            return q.options?.map((option, index) => (
-                <label key={index} className="option">
-                    <input
-                        type="radio"
-                        name={`question-${q.id}`}
-                        value={option}
-                        checked={q.selected === option}
-                        onChange={() => handleSingleChoice(option)}
-                    />
-                    {option}
-                </label>
-            ))
-        } else if (q.type === "multiple" || q.type === "marked") {
-            return q.options?.map((option, index) => {
-                const selectedArray = Array.isArray(q.selected) ? q.selected : []
-                return (
-                    <label key={index} className="option">
-                        <input
-                            type="checkbox"
-                            name={`question-${q.id}`}
-                            value={option}
-                            checked={selectedArray.includes(option)}
-                            onChange={() => handleMultipleChoice(option)}
-                        />
-                        {option}
-                    </label>
-                )
-            })
-        } else if (q.type === "input") {
-            return (
-                <div className="input-container">
-                    <input
-                        type="text"
-                        placeholder="Type your answer here..."
-                        value={(q.selected as string) || ""}
-                        onChange={handleInputChange}
-                        className="text-input"
-                    />
-                </div>
-            )
-        }
-        return null
-    }
-
-    return (
-        <div className="quiz-container">
-            {isLoading && <div className="loading">Loading questions...</div>}
-            {error && (
-                <div className="error">
-                    {error}
-                    <button onClick={() => fetchQuestions()} className="retry-button">
-                        Try Again
-                    </button>
-                </div>
-            )}
-            {!isLoading && !error && (
-                <div className="question-box">
-                    <h2 className="question-text">{currentQuestion.question}</h2>
-                    <div className="options-container">{renderOptions(currentQuestion)}</div>
-                    <div className="navigation">
-                        {!result && (
-                            <button onClick={handleCheckAnswer} className="nav-button">
-                                Check Answer
-                            </button>
-                        )}
-                        {result && (
-                            <>
-                                <div className={`result ${result.startsWith("Right") ? "result-right" : "result-wrong"}`}>
-                                    <strong>{result}</strong>
-                                </div>
-                                <button onClick={handleNextQuestion} className="nav-button">
-                                    Next Question
-                                </button>
-                            </>
-                        )}
-                    </div>
-                </div>
-            )}
-        </div>
-    )
+function TopicRow({ x, go }: { x: TopicInfo; go: (v: View) => void }) {
+  const s = topicStats(x.id)
+  const known = Math.max(x.questions, s.seen)
+  return (
+    <li className="topic">
+      <div className="info">
+        <h4>{x.title}</h4>
+        {x.concepts.length > 0 && <p className="chips">{x.concepts.slice(0, 4).map((k) => <span key={k}>{k}</span>)}</p>}
+        <p className="sub">
+          {s.seen === 0 ? <span className="badge">Nouveau</span> : <>{s.mastered} maîtrisée{s.mastered > 1 ? "s" : ""} sur {s.seen} vue{s.seen > 1 ? "s" : ""}</>}
+          {known > 0 && s.seen > 0 && <span className="meter" aria-hidden="true"><i style={{ width: `${Math.min(100, (s.mastered / Math.max(known, 1)) * 100)}%` }} /></span>}
+        </p>
+      </div>
+      <div className="actions">
+        <button className="primary" onClick={() => go({ k: "quiz", topic: x.id, title: x.title })}>{s.seen === 0 ? "Commencer" : "Continuer"}</button>
+        <button onClick={() => go({ k: "fiche", id: x.id })}>Fiche</button>
+      </div>
+    </li>
+  )
 }
 
-function App() {
-    return (
-        <div className="App">
-            <h1 className="app-title">CPES Quiz</h1>
-            <Quiz />
-        </div>
-    )
+function Home({ go }: { go: (v: View) => void }) {
+  const [courses, setCourses] = useState<Course[] | null>(null)
+  const [error, setError] = useState("")
+  const [q, setQ] = useState("")
+  useEffect(() => { api.topics().then(setCourses).catch((e: Error) => setError(e.message)) }, [])
+  const t = totals()
+  const last = getLast()
+  const shown = useMemo(() => {
+    const needle = q.trim().toLowerCase()
+    return (courses ?? []).map((c) => ({
+      ...c,
+      topics: c.topics.filter((x) => !needle || `${x.title} ${x.concepts.join(" ")} ${c.title}`.toLowerCase().includes(needle)),
+    })).filter((c) => c.topics.length)
+  }, [courses, q])
+
+  return (
+    <>
+      <section className="hero">
+        <h1>Prêt à réviser ?</h1>
+        <p>Choisis un sujet : les questions sont écrites à partir de tes cours, et chaque réponse te montre la phrase du cours qui la justifie.</p>
+      </section>
+
+      {saveFailed && <div className="notice" role="alert">Ta progression ne peut pas être enregistrée dans ce navigateur (navigation privée ou stockage plein).</div>}
+
+      {(t.due > 0 || last) && (
+        <section className="next" aria-label="Pour continuer">
+          {t.due > 0 && (
+            <button className="primary big" onClick={() => go({ k: "review" })}>
+              Réviser {t.due} question{t.due > 1 ? "s" : ""} <small>prévue{t.due > 1 ? "s" : ""} aujourd'hui</small>
+            </button>
+          )}
+          {last && <button className="big" onClick={() => go({ k: "quiz", topic: last.topic, title: last.title })}>Reprendre : {last.title}</button>}
+        </section>
+      )}
+
+      {t.seen > 0 && (
+        <p className="stats" aria-label="Progression">
+          <span><b>{t.seen}</b> questions vues</span><span><b>{t.mastered}</b> maîtrisées</span>
+        </p>
+      )}
+
+      <input className="search" type="search" placeholder="Chercher un sujet ou une notion…" value={q}
+        onChange={(e) => setQ(e.target.value)} aria-label="Chercher un sujet ou une notion" />
+      {error && <div className="error" role="alert"><p>{error}</p><button onClick={() => location.reload()}>Recharger</button></div>}
+      {!courses && !error && <div className="loading" role="status"><div className="spinner" /><p>Chargement des cours…</p></div>}
+      {shown.map((c) => {
+        const started = c.topics.filter((x) => topicStats(x.id).seen > 0).length
+        return (
+          <details key={c.id} className="course" open={!!q || shown.length === 1}>
+            <summary>
+              <span className="ico" aria-hidden="true">{iconFor(c.title)}</span>
+              <span className="name">{c.title.replace(/^S\d\s+\w+\s+-\s+/, "")}</span>
+              <small>{started}/{c.topics.length} commencé{started > 1 ? "s" : ""}</small>
+            </summary>
+            <ul>{c.topics.map((x) => <TopicRow key={x.id} x={x} go={go} />)}</ul>
+          </details>
+        )
+      })}
+      {courses && !shown.length && <p className="empty">{q ? "Aucun sujet ne correspond à ta recherche." : "Aucun sujet disponible pour l'instant."}</p>}
+    </>
+  )
 }
 
-export default App
+function FicheView({ id, home, quiz }: { id: string; home: () => void; quiz: (f: Fiche) => void }) {
+  const [f, setF] = useState<Fiche | null>(null)
+  const [error, setError] = useState("")
+  useEffect(() => { api.fiche(id).then(setF).catch((e: Error) => setError(e.message)) }, [id])
+  return (
+    <section className="fiche">
+      <header className="session-head">
+        <button className="ghost" onClick={home}>← Sujets</button>
+        <h2>{f?.title ?? "Fiche de cours"}</h2>
+        {f && <button className="primary" onClick={() => quiz(f)}>S'entraîner</button>}
+      </header>
+      {error && <div className="error" role="alert"><p>{error}</p></div>}
+      {!f && !error && <div className="loading" role="status"><div className="spinner" /></div>}
+      {f && <><p className="sub">{f.source.split("/").slice(-2).join(" › ")} · pages {f.pages[0]} à {f.pages[1]}</p><Doc md={f.body} /></>}
+    </section>
+  )
+}
+
+const dec = (s: string) => { try { return decodeURIComponent(s) } catch { return null } }
+
+const parse = (h: string): View => {
+  const parts = h.replace(/^#/, "").split("/") // ["", "t", id, title]
+  const k = parts[1], a = dec(parts[2] ?? ""), title = dec(parts[3] ?? "")
+  if (k === "t" && a) return { k: "quiz", topic: a, title: title ?? "Entraînement" }
+  if (k === "review") return { k: "review" }
+  if (k === "fiche" && a) return { k: "fiche", id: a }
+  return { k: "home" }
+}
+const hash = (v: View) =>
+  v.k === "quiz" ? `#/t/${encodeURIComponent(v.topic)}/${encodeURIComponent(v.title)}`
+  : v.k === "review" ? "#/review" : v.k === "fiche" ? `#/fiche/${encodeURIComponent(v.id)}` : "#/"
+
+export default function App() {
+  const [view, setView] = useState<View>(() => parse(location.hash))
+  useEffect(() => {
+    const on = () => { setView(parse(location.hash)); window.scrollTo(0, 0) }
+    window.addEventListener("hashchange", on)
+    return () => window.removeEventListener("hashchange", on)
+  }, [])
+  const go = (v: View) => { location.hash = hash(v) }
+  const home = () => go({ k: "home" })
+  return (
+    <div className="app">
+      <header className="top"><a href="#/" className="brand">CPES Quiz</a><span className="tag-line">Révise tes cours, question après question</span></header>
+      <main>
+        <Boundary key={hash(view)}>
+          {view.k === "home" && <Home go={go} />}
+          {view.k === "quiz" && <Session key={view.topic} mode={{ topic: view.topic, title: view.title }} onExit={home} onFiche={(id) => go({ k: "fiche", id })} />}
+          {view.k === "review" && <Session mode="review" onExit={home} onFiche={(id) => go({ k: "fiche", id })} />}
+          {view.k === "fiche" && <FicheView id={view.id} home={home} quiz={(f) => go({ k: "quiz", topic: f.id, title: f.title })} />}
+        </Boundary>
+      </main>
+    </div>
+  )
+}
