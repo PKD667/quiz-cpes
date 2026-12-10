@@ -51,24 +51,55 @@ courses, and `exam:` pointers to past-exam questions found in the annales docume
 
 ## Runtime
 
-`server/` (Python, small): serves topics, generates questions on demand through the fleet AI
-router (`USI_AI_URL`, injected by `usi.deployments`), caches them.
+`server/app.py` (stdlib Python): serves topic files and generates questions on demand through an
+OpenAI-compatible endpoint (the fleet AI router, `USI_AI_URL`), validates them, caches them.
 
 | Route | Purpose |
 |---|---|
-| `GET /quiz/topics` | course → topic tree with title, concepts, size, question counts |
-| `GET /quiz/topics/{id}` | the fiche (for "re-read before answering") |
-| `POST /quiz/questions` `{topic, n, kinds}` | generated + validated question set |
+| `GET /quiz/topics` | course -> topic tree (title, concepts, pages, cached question count) |
+| `GET /quiz/topics/{id}` | the study file ("fiche") |
+| `POST /quiz/questions` `{topic, n, seen}` | questions the client has not seen; cached ones return at once |
 
-Question generation contract: the model gets one topic file and must return JSON questions
-(`single | multiple | input`) each with an `evidence` quote and page. The server **rejects any
-question whose evidence quote is not a verbatim substring of the topic file**, that is the
-anti-hallucination check; and rejects shape errors (answer not among options, etc.).
-Accepted sets are cached by (topic file hash, prompt version), so a course update invalidates
-exactly the topics that changed.
+What a generated question must pass before anyone sees it (`validate`):
+
+- **Grounded:** `evidence.quote` is a verbatim passage of the topic file (tolerant of bullets,
+  page markers, `$`, doubled backslashes; strict on every word). This is the anti-hallucination check.
+- **Well-formed:** types `single | multiple | input`, 3-6 distinct options, valid integer answer indices,
+  bounded lengths, and no correct option copied into the question statement.
+- **Figures:** optional inline SVG, kept only if the question refers to it, whitelist-sanitized
+  (no script/style/links, numeric attributes, ids namespaced); a bad figure rejects the question.
+- Maths: LaTeX in `$...$` / `$$...$$` everywhere, rendered client-side by KaTeX (`trust:false`).
+
+Serving: cached questions never wait for a running generation; a background top-up keeps the pool
+ahead of the student. One generation at a time per GPU (semaphore), per-topic locks with timeouts,
+per-client rate limit, bounded connections, request-size and read timeouts, a strict CSP, generic
+French error messages (details go to the log). Cache is keyed by topic-file hash, so a course update
+invalidates exactly the topics that changed; stale rows are purged at start.
 
 ## UI
 
-Topic browser (course → topic) instead of "random file"; modes: one topic, one course, mixed;
-spaced-repetition (Leitner boxes) kept in the browser; after each answer show the evidence quote
-and a link to the fiche; keyboard-first; French. No accounts: progress is local.
+French, keyboard-first, light/dark. Topic browser grouped by course with per-topic progress and
+"Nouveau / Continuer"; "Réviser" (spaced repetition, Leitner boxes kept in the browser) and "Reprendre"
+shortcuts; one question at a time with a progress bar, explicit check marks (✓/✗, never colour alone),
+partial-credit feedback on multiple answers, the evidence quote in the course shown after each answer
+with a link to the fiche, and an end-of-series recap of the missed questions. No accounts.
+
+## Tests
+
+| Layer | Where | What |
+|---|---|---|
+| Backend | `server/test_app.py` (23) | validation, sanitizer bypass attempts, caching, non-blocking serving, hostile requests, rate limit |
+| Browser | `e2e/shots.py` (120 assertions x 3 viewports/themes) | LaTeX + figure rendering, keyboard flow, French text, no off-origin request, no console error, screenshots |
+| Review | Haiku subagents | content review of every topic; visual, accessibility and security review of the site |
+
+## Not deployed yet (decisions needed)
+
+1. **A chat model on the USI router.** camarade's router serves only `embed`; no chat model is declared
+   and `karl-moteur` is inactive. Tests ran on a 4B model (Qwen3-4B-Instruct Q4) started by hand on the
+   GTX 980 (about 2 minutes for a first batch of 5-6 questions, 3.2 of 4 GB VRAM). Production needs a
+   declared model in `usi.ai.models` and `QUIZ_MODEL` set to its name.
+2. **Packaging and wiring in `servers`:** a flake package (server + `dist/`), `usi.deployments.quiz`
+   with `ai = true`, a vhost on indus, and a place for `topics/` and the sqlite file in usi-data.
+   `servers` master auto-deploys, so this goes through `usi sync deploy` after review, not a push.
+3. **Who may read the fiches.** `GET /quiz/topics/{id}` returns condensed ENS course material to anyone
+   who can reach the site. Keep it private (PAM gate / LAN) or accept that, before exposing it.
