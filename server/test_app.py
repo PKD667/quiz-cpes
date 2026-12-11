@@ -306,6 +306,40 @@ class Api(Base):
         self.assertEqual(self.store.counts().get("abc123def456-01", 0), 0)
 
 
+class Window(unittest.TestCase):
+    BODY = "\n".join(["## Partie A"] + [f"- fait numéro {i} sur les cratères (p.{i})" for i in range(300)])
+
+    def test_slice_fits_budget_and_keeps_its_heading(self):
+        import random
+        for seed in range(30):
+            w = A.window(self.BODY, 800, random.Random(seed))
+            self.assertLessEqual(len(w), 800 + 40)
+            self.assertGreater(len(w), 300, "never a tiny slice, even near the end")
+            self.assertTrue(set(w.split("\n")) <= set(self.BODY.split("\n")), "only whole lines of the fiche")
+        self.assertEqual(A.window("court", 800), "court")
+
+    def test_small_context_clamps_generation(self):
+        g = A.Generator("http://x", "m", ctx=4096)
+        self.assertEqual((g.max_n, g.max_out), (4, 1400)); self.assertLess(g.chars, 5000)
+        big = A.Generator("http://x", "m", ctx=32768)
+        self.assertEqual(big.max_n, A.GEN_BATCH); self.assertGreater(big.chars, 10 ** 6)
+
+
+class SnapQuote(unittest.TestCase):
+    BODY = "## Faits\n- Un cratère de plus de 100 km provoque des extinctions majeures (p.43).\n- La relation vient de Raup, 1992 (p.43)."
+
+    def test_close_paraphrase_is_snapped_to_the_real_line(self):
+        q = {"evidence": {"quote": "Un cratère de plus de 100 km provoque des extinctions importantes"}}
+        A.snap_quote(q, self.BODY)
+        self.assertEqual(q["evidence"]["quote"], "Un cratère de plus de 100 km provoque des extinctions majeures")
+
+    def test_verbatim_and_unrelated_quotes_are_left_alone(self):
+        ok = {"evidence": {"quote": "La relation vient de Raup, 1992"}}; A.snap_quote(ok, self.BODY)
+        self.assertEqual(ok["evidence"]["quote"], "La relation vient de Raup, 1992")
+        far = {"evidence": {"quote": "La mitose comporte quatre phases successives bien distinctes"}}; A.snap_quote(far, self.BODY)
+        self.assertTrue(far["evidence"]["quote"].startswith("La mitose"), "not close to anything: validate() will reject it")
+
+
 class RateLimited(unittest.TestCase):
     def test_burst_then_429_then_recovery(self):
         rl = A.RateLimit(per_minute=60, burst=3)

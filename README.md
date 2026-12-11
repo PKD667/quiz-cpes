@@ -33,3 +33,9 @@ Tune with `QUIZ_EMBED_OK` (default 0.84) and `QUIZ_EMBED_CLOSE` (0.70); measured
 paraphrase 0.91, near miss 0.74, related concept 0.70, unrelated 0.56. Limits: embeddings cannot tell
 near-opposites apart (mitose / méiose scores 0.71), so "almost" never counts as right, and the student can
 still press "J'avais juste".
+
+## Install (user unit)
+
+`deploy/install.sh` copies the code and the published topics to `pkd@camarade:~/code/quiz-cpes`, builds the front end there,
+and (re)starts `quiz-cpes.service` as a systemd user unit. Model, embedding model and context are set in the unit
+(`QUIZ_MODEL=lfm3`, `QUIZ_EMBED_MODEL=embed`, `QUIZ_CTX=4096`). Logs: `ssh pkd@camarade journalctl --user -u quiz-cpes`.

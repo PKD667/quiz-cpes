@@ -21,7 +21,7 @@ Config (env): QUIZ_TOPICS, QUIZ_DB, QUIZ_AI_URL (default USI_AI_URL), QUIZ_MODEL
   QUIZ_EMBED_MODEL (+ QUIZ_EMBED_URL, QUIZ_EMBED_OK, QUIZ_EMBED_CLOSE): embedding model for grading free-text answers;
   without it free-text answers are graded by text match only.
 """
-import hashlib, json, math, os, re, sqlite3, sys, threading, time, unicodedata, urllib.request, urllib.error
+import hashlib, json, math, os, random, re, sqlite3, sys, threading, time, unicodedata, urllib.request, urllib.error
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -243,6 +243,27 @@ Pas de script, pas de style, pas de lien externe. Largeur utile 300 à 400, text
 La figure doit être cohérente avec l'énoncé. Si tu n'es pas sûr de la dessiner correctement, n'en mets pas."""
 
 
+# For small-context models (the fleet's LFM3): shorter, one worked example, no figures.
+USER_SMALL = """Fiche de cours (titre : {title}) :
+<<<
+{body}
+>>>
+
+Écris {n} questions de QCM en français sur cette fiche. Règles :
+- l'énoncé est une vraie question qui finit par « ? » ; il ne recopie pas une ligne de la fiche ni la réponse ;
+- propositions courtes (moins de 12 mots), toutes différentes, plausibles ; une seule bonne réponse sauf pour "multiple" (alors 2 ou 3 bonnes sur 4) ;
+- "evidence.quote" : une phrase de la fiche recopiée MOT POUR MOT (30 à 150 caractères), sans la modifier ;
+- mélange les types "single", "multiple" et "input" ; mathématiques LaTeX entre $...$ si utile (antislash doublé dans le JSON) ;
+- questions déjà posées à éviter : {avoid}
+
+Réponds par UN objet JSON de cette forme (remplace chaque <...> par du contenu tiré de LA FICHE ci-dessus) :
+{{"questions":[
+{{"type":"single","prompt":"<question ?>","options":["<A>","<B>","<C>","<D>"],"correct":[<indice 0-3>],"explanation":"<1 à 2 phrases>","evidence":{{"quote":"<phrase de la fiche, mot pour mot>","page":<numéro ou null>}}}},
+{{"type":"multiple","prompt":"<question ?>","options":["<A>","<B>","<C>","<D>"],"correct":[<2 indices>],"explanation":"<...>","evidence":{{"quote":"<...>","page":<...>}}}},
+{{"type":"input","prompt":"<question ?>","accept":["<réponse courte>"],"explanation":"<...>","evidence":{{"quote":"<...>","page":<...>}}}}
+]}}"""
+
+
 MAX_POOL = 200
 
 
@@ -287,15 +308,58 @@ class Store:
             self.db.commit()
 
 
+def window(body: str, chars: int, rnd=random) -> str:
+    """A contiguous slice of the fiche that fits the model's context: from a random line, with the section heading above it.
+    Questions are still checked against the whole fiche, so the evidence quote only has to exist there."""
+    if len(body) <= chars:
+        return body
+    lines = body.split("\n")
+    start = rnd.randrange(len(lines))
+    head = next((lines[i] for i in range(start, -1, -1) if lines[i].startswith("#")), "")
+    out, size = ([head] if head and not lines[start].startswith("#") else []), len(head)
+    i = start
+    while i < len(lines) and size + len(lines[i]) + 1 <= chars:
+        out.append(lines[i]); size += len(lines[i]) + 1; i += 1
+    if i >= len(lines) and size < chars * 0.6:        # near the end: wrap to the start so the slice is never tiny
+        j = 0
+        while j < start and size + len(lines[j]) + 1 <= chars:
+            out.append(lines[j]); size += len(lines[j]) + 1; j += 1
+    return "\n".join(out)
+
+
+def snap_quote(q: dict, body: str, floor: float = 0.82) -> None:
+    """A small model often paraphrases its evidence by a word or two. If the quote is not verbatim but is very close to
+    one line of the fiche, replace it with that line (bullet and page mark removed). Otherwise leave it: validate() rejects."""
+    ev = q.get("evidence")
+    if not isinstance(ev, dict) or not isinstance(ev.get("quote"), str) or norm(ev["quote"]) in norm(body):
+        return
+    import difflib
+    want, best, line = norm(ev["quote"]), 0.0, None
+    for l in body.split("\n"):
+        text = re.sub(r"\s*\(p\.\d+(?:[-–]\d+)?\)\s*[.;]?\s*$", "", re.sub(r"^\s*[-*•]\s*", "", l)).strip()
+        if len(text) < 20 or text.startswith("#"):
+            continue
+        r = difflib.SequenceMatcher(None, want, norm(text), autojunk=False).ratio()
+        if r > best:
+            best, line = r, text
+    if line and best >= floor:
+        ev["quote"] = line[:300]
+
+
 class Generator:
-    def __init__(self, url, model):
+    def __init__(self, url, model, ctx=None):
         self.url, self.model = url.rstrip("/"), model
+        self.ctx = int(ctx or os.environ.get("QUIZ_CTX", "4096"))          # the router's context for this model
+        small = self.ctx < 8192
+        self.max_out = 1400 if small else 4000
+        self.max_n = 4 if small else GEN_BATCH
+        self.chars = int(max(2500, (self.ctx - 3000) * 2.8)) if small else 10 ** 9
         self.slots = threading.Semaphore(int(os.environ.get("QUIZ_CONCURRENCY", "1")))   # one GPU
         self.verdict_slot = threading.Semaphore(2)    # short call: never queued behind long question generation
 
     def call(self, messages, plain=False):
-        req_body = {"model": self.model, "messages": messages, "temperature": 0.4 if plain else 0.6,
-                    "max_tokens": 500 if plain else 4000}
+        req_body = {"model": self.model, "messages": messages, "temperature": 0.4 if plain else (0.35 if self.ctx < 8192 else 0.6),
+                    "max_tokens": 500 if plain else self.max_out}
         if not plain:
             req_body["response_format"] = {"type": "json_object"}
         body = json.dumps(req_body).encode()
@@ -330,8 +394,10 @@ class Generator:
             raise Busy(MSG_BUSY)
         try:
             msg = [{"role": "system", "content": SYSTEM},
-                   {"role": "user", "content": USER.format(title=topic["title"], body=topic["body"], n=n,
-                                                           avoid="\n".join(f"- {a[:100]}" for a in avoid[-12:]) or "(aucune)")}]
+                   {"role": "user", "content": (USER_SMALL if self.ctx < 8192 else USER).format(
+                                                           title=topic["title"], body=window(topic["body"], self.chars),
+                                                           n=min(n, self.max_n),
+                                                           avoid="\n".join(f"- {a[:100]}" for a in avoid[-6:]) or "(aucune)")}]
             raw = self.call(msg)
         finally:
             self.slots.release()
@@ -348,6 +414,8 @@ class Generator:
         good, rejected = [], []
         for q in items:
             try:
+                if isinstance(q, dict):
+                    snap_quote(q, topic["body"])
                 good.append(validate(q, topic))
             except (ValueError, ET.ParseError, AttributeError, TypeError, KeyError) as e:
                 rejected.append(str(e))

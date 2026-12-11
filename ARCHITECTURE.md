@@ -94,14 +94,26 @@ with a link to the fiche, and an end-of-series recap of the missed questions. No
 | Browser | `e2e/shots.py` (123 assertions x 3 viewports/themes) | LaTeX + figure rendering, keyboard flow, French text, no off-origin request, no console error, screenshots |
 | Review | Haiku subagents | content review of every topic; visual, accessibility and security review of the site |
 
-## Not deployed yet (decisions needed)
+## Running it
 
-1. **A chat model on the USI router.** camarade's router serves only `embed`; no chat model is declared
-   and `karl-moteur` is inactive. Tests ran on a 4B model (Qwen3-4B-Instruct Q4) started by hand on the
-   GTX 980 (about 2 minutes for a first batch of 5-6 questions, 3.2 of 4 GB VRAM). Production needs a
-   declared model in `usi.ai.models` and `QUIZ_MODEL` set to its name.
-2. **Packaging and wiring in `servers`:** a flake package (server + `dist/`), `usi.deployments.quiz`
-   with `ai = true`, a vhost on indus, and a place for `topics/` and the sqlite file in usi-data.
-   `servers` master auto-deploys, so this goes through `usi sync deploy` after review, not a push.
-3. **Who may read the fiches.** `GET /quiz/topics/{id}` returns condensed ENS course material to anyone
-   who can reach the site. Keep it private (PAM gate / LAN) or accept that, before exposing it.
+The quiz runs as a systemd **user unit of pkd** (`deploy/quiz-cpes.service`, installed by `deploy/install.sh`), not as a service in
+the `servers` repo. On camarade it talks to the fleet router on `127.0.0.1:8081`: questions are written by the router's default chat
+model `lfm3`, free-text answers are graded by its `embed` model. `/home` on camarade is NFS (root cannot write it), so the install
+script logs in as `pkd@camarade`; the build runs there too.
+
+`lfm3` has a 4096-token context on the router, so for small-context models (`QUIZ_CTX`, default 4096) the server:
+- sends a window of the fiche (a random contiguous slice with its section heading) instead of the whole file, and asks for at most
+  4 questions per call, with a shorter prompt (`USER_SMALL`) built on a placeholder skeleton rather than a worked example (the model
+  copies examples);
+- snaps an evidence quote that is a word or two off to the closest real line of the fiche (`snap_quote`, similarity >= 0.82), so the
+  verbatim-evidence check stays strict while the small model's paraphrase habit stops costing every question;
+- still validates against the whole fiche: a question whose quote matches nothing is rejected.
+
+Measured on camarade (lfm3, 5 topics): 2-4 valid questions per call of 4, 10-34 s per call. Questions are valid and grounded but
+plain; some are statements ending in "?". A larger context or a stronger model declared on the router would improve both.
+
+## Open decisions
+
+1. **Who may read the fiches.** `GET /quiz/topics/{id}` returns condensed ENS course material to anyone who can reach the site
+   (127.0.0.1:8787 today; nothing is exposed). Keep it behind the PAM gate / LAN before putting a vhost in front of it.
+2. **A vhost / DNS name** is not wired (and the `servers` repo is deliberately untouched).
