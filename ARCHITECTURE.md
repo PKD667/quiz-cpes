@@ -102,15 +102,21 @@ model `lfm3`, free-text answers are graded by its `embed` model. `/home` on cama
 script logs in as `pkd@camarade`; the build runs there too.
 
 `lfm3` has a 4096-token context on the router, so for small-context models (`QUIZ_CTX`, default 4096) the server:
-- sends a window of the fiche (a random contiguous slice with its section heading) instead of the whole file, and asks for at most
-  4 questions per call, with a shorter prompt (`USER_SMALL`) built on a placeholder skeleton rather than a worked example (the model
-  copies examples);
-- snaps an evidence quote that is a word or two off to the closest real line of the fiche (`snap_quote`, similarity >= 0.82), so the
-  verbatim-evidence check stays strict while the small model's paraphrase habit stops costing every question;
-- still validates against the whole fiche: a question whose quote matches nothing is rejected.
+- sends a window of the fiche (a random contiguous slice with its section heading), asks for at most 4 questions per call, and uses a
+  short prompt (`USER_SMALL`) with a placeholder skeleton (the model copies worked examples);
+- uses **grammar-constrained decoding**: llama.cpp (the router) turns a JSON schema into a grammar (`response_format: json_schema`),
+  so the model cannot produce a malformed question. The schema (`schema_small`) fixes question 1..n's type by position (single,
+  single, multiple, input), the exact number of right and wrong answers, length bounds, and makes `quote` an **enum of the real
+  lines of its own slice of the window**: every evidence quote is verbatim by construction, the page comes from the chosen line,
+  and two questions of a batch cannot quote the same line. The model writes quote, question, answer, wrong answers, explanation;
+  the server (`expand`) shuffles the options and computes the indices, so it never counts indices;
+- repairs `\frac` written with one backslash inside JSON (decoded as a form feed) and rejects non-Latin scripts, questions that need
+  the fiche in front of the student ("cette section", "la fiche"), placeholder options ("Réponse 1"), and answers quoted in the question.
 
-Measured on camarade (lfm3, 5 topics): 2-4 valid questions per call of 4, 10-34 s per call. Questions are valid and grounded but
-plain; some are statements ending in "?". A larger context or a stronger model declared on the router would improve both.
+Measured on camarade (lfm3, same 5 topics): free-form JSON prompt 9 of 20 valid questions; constrained decoding 16 of 20. On 8
+other topics 27 of 32. Cached questions are keyed by `PROMPT_VERSION` (now 2), so changing the generator purges them at start.
+Remaining failures are the model's own slips (duplicate options, a correct option repeated in the question). A larger context or
+a stronger model declared on the router would improve question quality further.
 
 ## Open decisions
 

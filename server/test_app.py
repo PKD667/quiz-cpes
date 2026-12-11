@@ -340,6 +340,72 @@ class SnapQuote(unittest.TestCase):
         self.assertTrue(far["evidence"]["quote"].startswith("La mitose"), "not close to anything: validate() will reject it")
 
 
+class SmallModelFormat(unittest.TestCase):
+    def test_expand_builds_options_and_indices(self):
+        import random
+        q = A.expand({"type": "single", "quote": "Q", "page": 3, "question": "Quel est X ?", "answer": "A", "wrong": ["B", "C", "D"], "why": "Parce que."},
+                     random.Random(1))
+        self.assertEqual(sorted(q["options"]), ["A", "B", "C", "D"]); self.assertEqual(q["options"][q["correct"][0]], "A")
+        m = A.expand({"type": "multiple", "quote": "Q", "question": "Quels ?", "answers": ["A", "B"], "wrong": ["C", "D"], "why": "w"}, random.Random(2))
+        self.assertEqual(sorted(m["options"][i] for i in m["correct"]), ["A", "B"])
+        i = A.expand({"type": "input", "quote": "Q", "question": "Combien ?", "answer": "Quatre", "why": "w"})
+        self.assertEqual(i["accept"], ["quatre"])
+        self.assertEqual(A.expand({"prompt": "déjà canonique"}), {"prompt": "déjà canonique"})
+
+    def test_questions_that_need_the_fiche_or_use_placeholders_are_rejected(self):
+        t = {"sha": "x", "body": "Un cratère de plus de 100 km provoque des extinctions majeures (p.43)."}
+        base = dict(type="single", options=["a b", "c d", "e f"], correct=[0], explanation="Parce que.",
+                    evidence={"quote": "Un cratère de plus de 100 km provoque des extinctions majeures", "page": 43})
+        for bad in [dict(prompt="Quel est le fait à retenir de cette section ?"), dict(prompt="Que dit la fiche à propos du cratère ?"),
+                    dict(prompt="Quel diamètre provoque des extinctions ?", options=["Réponse 1", "Réponse 2", "c d"])]:
+            with self.subTest(bad["prompt"]), self.assertRaises(ValueError):
+                A.validate({**base, **bad}, t)
+        A.validate({**base, "prompt": "Quel diamètre provoque des extinctions majeures ?"}, t)
+
+
+class ConstrainedDecoding(unittest.TestCase):
+    WIN = ("## Faits\n- Un cratère de plus de 100 km provoque des extinctions majeures (p.43).\n"
+           "- La relation entre taux d'extinction et diamètre vient de Raup (p.44-45).\n- $x^2+y^2$ (p.2)\n"
+           "- Le cours ne signale pas de piège particulier.\n- court\n- Les impacts de météorites sont une cause possible de crise (p.46).")
+
+    def test_candidates_are_clean_real_lines_with_their_page(self):
+        c = A.candidates(self.WIN)
+        self.assertEqual(c["Un cratère de plus de 100 km provoque des extinctions majeures"], 43)
+        self.assertEqual(c["La relation entre taux d'extinction et diamètre vient de Raup"], 44)
+        self.assertEqual(len(c), 3, "formula-only, too short and note lines are not offered")
+        for q in c:
+            self.assertIn(A.norm(q), A.norm(self.WIN), "verbatim by construction")
+
+    def test_schema_forces_the_shape(self):
+        quotes = [f"Une phrase numéro {k} qui parle des cratères et des extinctions" for k in range(9)]
+        sch = A.schema_small(4, quotes)
+        arr = sch["properties"]["questions"]
+        self.assertEqual((arr["minItems"], arr["maxItems"]), (4, 4))
+        kinds = [x["properties"]["type"]["const"] for x in arr["prefixItems"]]
+        self.assertEqual(kinds, ["single", "single", "multiple", "input"])
+        single, _, multiple, inp = arr["prefixItems"]
+        self.assertEqual(single["properties"]["wrong"]["minItems"], 3); self.assertEqual(multiple["properties"]["wrong"]["maxItems"], 2)
+        self.assertIn("answer", inp["required"]); self.assertNotIn("wrong", inp["properties"])
+        self.assertTrue(all(x["additionalProperties"] is False for x in arr["prefixItems"]))
+        groups = [x["properties"]["quote"]["enum"] for x in arr["prefixItems"]]
+        flat = [q for g in groups for q in g]
+        self.assertEqual(len(flat), len(set(flat)), "no two questions can quote the same line")
+        self.assertTrue(set(flat) <= set(quotes))
+
+    def test_single_backslash_latex_survives_json_decoding(self):
+        raw = '{"a": "$\\frac{1}{n}$"}'.replace("\\\\", "\\")
+        broken = json.loads('{"a": "$\\frac{1}{n}\\bar{X}$"}'.replace("\\\\", "\\"))["a"]
+        self.assertIn("\x0c", broken)
+        self.assertEqual(A.unctrl(broken), "$\\frac{1}{n}\\bar{X}$")
+
+    def test_foreign_script_is_rejected(self):
+        t = {"sha": "x", "body": "Un cratère de plus de 100 km provoque des extinctions majeures (p.43)."}
+        q = dict(type="input", prompt="Quel diamètre provoque des extinctions majeures ?", accept=["100 km 漿"], explanation="Parce que.",
+                 evidence={"quote": "Un cratère de plus de 100 km provoque des extinctions majeures", "page": 43})
+        with self.assertRaises(ValueError):
+            A.validate(q, t)
+
+
 class RateLimited(unittest.TestCase):
     def test_burst_then_429_then_recovery(self):
         rl = A.RateLimit(per_minute=60, burst=3)

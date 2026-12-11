@@ -26,7 +26,7 @@ import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-PROMPT_VERSION = "1"
+PROMPT_VERSION = "2"
 MAX_N = 10
 GEN_BATCH = 6
 SVG_MAX = 8000
@@ -158,6 +158,11 @@ def norm(s: str) -> str:
     return re.sub(r"[\s$*_`#>\[\]]+", "", s)
 
 
+REF_RE = re.compile(r"fait\s+à\s+retenir|cette\s+section|cette\s+fiche|la\s+fiche|ce\s+passage|le\s+texte|cette\s+diapositive|la\s+diapositive|ci-dessus|cette\s+question|sur\s+lesquels?\s+porte", re.I)
+FOREIGN_RE = re.compile("[\u0400-\u04ff\u0590-\u06ff\u0e00-\u0e7f\u3000-\u9fff\uac00-\ud7af]")
+PLACEHOLDER_RE = re.compile(r"^\s*(réponse|réponses|fausse|bonne|erreur|option|proposition)\s*\d*\s*$|<[^>]{0,40}>", re.I)
+
+
 def validate(q: dict, topic: dict):
     """Return a clean question or raise ValueError naming the first problem."""
     t = q.get("type")
@@ -167,6 +172,10 @@ def validate(q: dict, topic: dict):
     expl = str(q.get("explanation", "")).strip()
     if len(prompt) < 12 or not expl:
         raise ValueError("prompt/explanation missing")
+    if FOREIGN_RE.search(prompt + expl + json.dumps(q.get("options") or q.get("accept") or [], ensure_ascii=False)):
+        raise ValueError("text in another script")
+    if REF_RE.search(unicodedata.normalize("NFC", prompt).replace("\u00a0", " ")):
+        raise ValueError("question depends on seeing the fiche")
     ev = q.get("evidence") or {}
     quote = str(ev.get("quote", "")).strip()
     nq = norm(quote)
@@ -186,6 +195,8 @@ def validate(q: dict, topic: dict):
             raise ValueError("options must be 3-6 non-empty strings")
         if len({norm(o) for o in opts}) != len(opts):
             raise ValueError("duplicate options")
+        if any(PLACEHOLDER_RE.search(str(o)) for o in opts):
+            raise ValueError("placeholder option")
         if any(len(o) > 300 for o in opts):
             raise ValueError("option too long")
         c = q.get("correct")
@@ -249,19 +260,110 @@ USER_SMALL = """Fiche de cours (titre : {title}) :
 {body}
 >>>
 
-Écris {n} questions de QCM en français sur cette fiche. Règles :
-- l'énoncé est une vraie question qui finit par « ? » ; il ne recopie pas une ligne de la fiche ni la réponse ;
-- propositions courtes (moins de 12 mots), toutes différentes, plausibles ; une seule bonne réponse sauf pour "multiple" (alors 2 ou 3 bonnes sur 4) ;
-- "evidence.quote" : une phrase de la fiche recopiée MOT POUR MOT (30 à 150 caractères), sans la modifier ;
-- mélange les types "single", "multiple" et "input" ; mathématiques LaTeX entre $...$ si utile (antislash doublé dans le JSON) ;
-- questions déjà posées à éviter : {avoid}
+À partir de cette fiche, écris {n} questions de QCM en français pour un étudiant ({mix}). Pour CHAQUE question, écris les champs dans cet ordre :
+1. "quote" : la phrase de la fiche qui contient le fait sur lequel porte la question (tu ne peux choisir que parmi les phrases de la fiche) ;
+2. "question" : une question complète sur ce fait, qui se comprend SANS la fiche sous les yeux (jamais « cette section », « le fait à retenir », « la fiche », « le texte »). Elle commence par un mot interrogatif (Quel, Quelle, Quels, Combien, Pourquoi, Comment, Que, À quoi, Dans quel cas) et finit par « ? ». Elle ne contient pas la réponse ;
+3. "answer" : la bonne réponse, courte (moins de 12 mots) ;
+4. "wrong" : 3 fausses réponses plausibles, courtes, différentes entre elles et de la bonne réponse ;
+5. "why" : une phrase qui explique la bonne réponse.
+Pour le type "multiple", remplace "answer" par "answers" (2 bonnes réponses) et donne 2 fausses réponses dans "wrong". Pour le type "input", pas de "wrong" : "answer" est un mot, un nombre ou une courte expression. Mathématiques en LaTeX entre $...$ si utile (antislash doublé dans le JSON).
+Chaque question porte sur un fait DIFFÉRENT de la fiche. Questions déjà posées, à ne pas répéter : {avoid}
 
-Réponds par UN objet JSON de cette forme (remplace chaque <...> par du contenu tiré de LA FICHE ci-dessus) :
+Réponds par UN objet JSON (remplace chaque <...> par du contenu tiré de LA FICHE ci-dessus) :
 {{"questions":[
-{{"type":"single","prompt":"<question ?>","options":["<A>","<B>","<C>","<D>"],"correct":[<indice 0-3>],"explanation":"<1 à 2 phrases>","evidence":{{"quote":"<phrase de la fiche, mot pour mot>","page":<numéro ou null>}}}},
-{{"type":"multiple","prompt":"<question ?>","options":["<A>","<B>","<C>","<D>"],"correct":[<2 indices>],"explanation":"<...>","evidence":{{"quote":"<...>","page":<...>}}}},
-{{"type":"input","prompt":"<question ?>","accept":["<réponse courte>"],"explanation":"<...>","evidence":{{"quote":"<...>","page":<...>}}}}
+{{"type":"single","quote":"<phrase de la fiche>","question":"<question ?>","answer":"<bonne réponse>","wrong":["<erreur plausible>","<autre erreur plausible>","<troisième erreur plausible>"],"why":"<explication>"}},
+{{"type":"multiple","quote":"<...>","question":"<question ?>","answers":["<bonne réponse>","<autre bonne réponse>"],"wrong":["<erreur plausible>","<autre erreur plausible>"],"why":"<...>"}},
+{{"type":"input","quote":"<...>","question":"<question ?>","answer":"<réponse courte>","why":"<...>"}}
 ]}}"""
+
+
+NOTE_LINE = re.compile(r"ne signale pas|aucun piège|illisible|texte joint|transcri", re.I)
+PAGE_AT_END = re.compile(r"\s*\(p\.(\d+)(?:\s*[-–]\s*\d+)?\)\s*[.;]?\s*$")
+
+
+def candidates(text: str, cap: int = 60):
+    """The lines of a window a model may quote, cleaned of bullets and page marks -> {quote: page}. Quotes taken from
+    this list are verbatim by construction."""
+    out = {}
+    for l in text.split("\n"):
+        l = l.strip()
+        if not l or l.startswith("#"):
+            continue
+        page = None
+        l = re.sub(r"^[-*•]\s*", "", l)
+        m = PAGE_AT_END.search(l)
+        if m:
+            page, l = int(m.group(1)), l[:m.start()].strip()
+        if NOTE_LINE.search(l) or len(re.sub(r"[\W\d_]", "", re.sub(r"\$[^$]*\$", "", l))) < 20:
+            continue            # working notes, and lines that are mostly formula (no words to ask about)
+        if 30 <= len(l) <= 280 and l not in out:
+            out[l] = page
+        if len(out) >= cap:
+            break
+    return out
+
+
+TYPES = {1: ["single"], 2: ["single", "input"], 3: ["single", "multiple", "input"]}
+
+
+def schema_small(n: int, quotes):
+    """JSON schema for llama.cpp's grammar-constrained decoding. Question i has a FIXED type and may only quote from its own
+    slice of the fiche's real lines, so a batch cannot repeat itself; counts of right and wrong answers are exact."""
+    quotes = list(quotes)
+    n = max(1, min(n, len(quotes))) if len(quotes) >= 3 else n
+    kinds = TYPES.get(n) or ["single", "single", "multiple", "input"][:n]
+    s_ = lambda lo, hi: {"type": "string", "minLength": lo, "maxLength": hi}
+    wrong = lambda k: {"type": "array", "minItems": k, "maxItems": k, "items": s_(1, 120)}
+    per = max(1, len(quotes) // n)
+
+    def obj(i, kind):
+        group = quotes[i * per:(i + 1) * per] if i < n - 1 else quotes[i * per:]
+        quote = {"enum": group} if len(group) >= 1 and len(quotes) >= 3 else s_(30, 250)
+        extra, req = {"single": ({"answer": s_(1, 120), "wrong": wrong(3)}, ["answer", "wrong"]),
+                      "multiple": ({"answers": {"type": "array", "minItems": 2, "maxItems": 2, "items": s_(1, 120)}, "wrong": wrong(2)},
+                                   ["answers", "wrong"]),
+                      "input": ({"answer": s_(1, 80)}, ["answer"])}[kind]
+        return {"type": "object", "additionalProperties": False, "required": ["type", "quote", "question", *req, "why"],
+                "properties": {"type": {"const": kind}, "quote": quote, "question": s_(15, 240), **extra, "why": s_(10, 300)}}
+    return {"type": "object", "additionalProperties": False, "required": ["questions"], "properties": {"questions": {
+        "type": "array", "minItems": n, "maxItems": n, "prefixItems": [obj(i, k) for i, k in enumerate(kinds)]}}}
+
+
+CTRL = {"\x08": "\\b", "\x0c": "\\f", "\x0b": "\\v", "\t": "\\t", "\r": "\\r", "\n": "\\n"}
+
+
+def unctrl(x):
+    """A model that writes \\frac or \\bar with ONE backslash inside JSON gets a form feed / backspace after decoding.
+    Put the backslash sequences back (LaTeX in these short fields never needs a real control character)."""
+    if isinstance(x, str):
+        return "".join(CTRL.get(c, c) for c in x)
+    if isinstance(x, list):
+        return [unctrl(i) for i in x]
+    if isinstance(x, dict):
+        return {k: unctrl(v) for k, v in x.items()}
+    return x
+
+
+def expand(item: dict, rnd=random, pages=None) -> dict:
+    """The small-model format (quote, question, answer, wrong) -> the canonical question; options are shuffled here,
+    so the model never has to count indices."""
+    if not isinstance(item, dict) or "question" not in item:
+        return item
+    item = unctrl(item)
+    t = item.get("type")
+    q = {"type": t, "prompt": str(item["question"]).strip(), "explanation": str(item.get("why") or "").strip(),
+         "evidence": {"quote": item.get("quote"), "page": (pages or {}).get(item.get("quote"), item.get("page"))}}
+    if t == "input":
+        a = str(item["answer"]).strip()
+        q["accept"] = [a.lower()]
+        return q
+    good = [str(x).strip() for x in ([item["answer"]] if t == "single" else item["answers"])]
+    wrong = [str(x).strip() for x in item["wrong"]]
+    opts = [(x, True) for x in good] + [(x, False) for x in wrong]
+    rnd.shuffle(opts)
+    q["options"] = [o for o, _ in opts]
+    q["correct"] = [i for i, (_, ok) in enumerate(opts) if ok]
+    return q
 
 
 MAX_POOL = 200
@@ -357,10 +459,12 @@ class Generator:
         self.slots = threading.Semaphore(int(os.environ.get("QUIZ_CONCURRENCY", "1")))   # one GPU
         self.verdict_slot = threading.Semaphore(2)    # short call: never queued behind long question generation
 
-    def call(self, messages, plain=False):
-        req_body = {"model": self.model, "messages": messages, "temperature": 0.4 if plain else (0.35 if self.ctx < 8192 else 0.6),
+    def call(self, messages, plain=False, schema=None):
+        req_body = {"model": self.model, "messages": messages, "temperature": 0.4 if plain else (0.3 if self.ctx < 8192 else 0.6),
                     "max_tokens": 500 if plain else self.max_out}
-        if not plain:
+        if schema:
+            req_body["response_format"] = {"type": "json_schema", "json_schema": {"name": "questions", "strict": True, "schema": schema}}
+        elif not plain:
             req_body["response_format"] = {"type": "json_object"}
         body = json.dumps(req_body).encode()
         req = urllib.request.Request(self.url + "/v1/chat/completions", body, {"Content-Type": "application/json"})
@@ -373,6 +477,10 @@ class Generator:
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             print(f"AI router unreachable: {e}", file=sys.stderr, flush=True)
             raise Upstream(MSG_MODEL_DOWN)
+
+    @staticmethod
+    def mix(n):
+        return {1: "1 single", 2: "1 single, 1 input", 3: "1 single, 1 multiple, 1 input"}.get(n, "2 single, 1 multiple, 1 input")
 
     def verdict(self, right, total, missed, topics):
         if not self.verdict_slot.acquire(timeout=5):
@@ -392,13 +500,17 @@ class Generator:
     def questions(self, topic, n, avoid):
         if not self.slots.acquire(timeout=30):
             raise Busy(MSG_BUSY)
+        pages, schema, n = {}, None, min(n, self.max_n)
         try:
+            body = window(topic["body"], self.chars)
+            if self.ctx < 8192:
+                pages = candidates(body)
+                schema = schema_small(n, pages)
             msg = [{"role": "system", "content": SYSTEM},
                    {"role": "user", "content": (USER_SMALL if self.ctx < 8192 else USER).format(
-                                                           title=topic["title"], body=window(topic["body"], self.chars),
-                                                           n=min(n, self.max_n),
+                                                           title=topic["title"], body=body, n=n, mix=self.mix(n),
                                                            avoid="\n".join(f"- {a[:100]}" for a in avoid[-6:]) or "(aucune)")}]
-            raw = self.call(msg)
+            raw = self.call(msg, schema=schema)
         finally:
             self.slots.release()
         i = raw.find("{")
@@ -411,12 +523,17 @@ class Generator:
         except (ValueError, KeyError, TypeError, RecursionError) as e:
             print(f"model output unusable: {e}", file=sys.stderr, flush=True)
             raise Upstream(MSG_BAD_OUTPUT)
-        good, rejected = [], []
+        good, rejected, seen_p = [], [], set(norm(a) for a in avoid)
         for q in items:
             try:
+                q = expand(q, pages=pages)
                 if isinstance(q, dict):
                     snap_quote(q, topic["body"])
-                good.append(validate(q, topic))
+                v = validate(q, topic)
+                if norm(v["prompt"]) in seen_p:
+                    raise ValueError("duplicate question")
+                seen_p.add(norm(v["prompt"]))
+                good.append(v)
             except (ValueError, ET.ParseError, AttributeError, TypeError, KeyError) as e:
                 rejected.append(str(e))
         print(f"gen {topic['id']}: {len(good)} ok, {len(rejected)} rejected {rejected[:4]}", file=sys.stderr, flush=True)
