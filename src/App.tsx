@@ -7,11 +7,9 @@ import type { Course, Fiche, TopicInfo } from "./types"
 
 type View = { k: "home" } | { k: "quiz"; topic: string; title: string } | { k: "review" } | { k: "fiche"; id: string }
 
-const ICONS: [RegExp, string][] = [
-  [/bio|vivant|sant|biodiv/i, "🧬"], [/stat|maths|math|learning/i, "📐"], [/info|R\b|algo|mod[ée]lisation/i, "💻"],
-  [/phys|chim/i, "⚛️"], [/g[ée]o|terre/i, "🌍"],
-]
-const iconFor = (title: string) => ICONS.find(([re]) => re.test(title))?.[1] ?? "📚"
+const PALETTE = ["#2f5d8a", "#1f7a45", "#9a5b13", "#7a3b8f", "#a23b3b", "#2b7a7a"]
+// A colored initial instead of an emoji: renders on every device, no font needed.
+const hue = (title: string) => PALETTE[[...title].reduce((a, c) => a + c.charCodeAt(0), 0) % PALETTE.length]
 
 class Boundary extends Component<{ children: ReactNode }, { failed: boolean }> {
   state = { failed: false }
@@ -94,12 +92,13 @@ function Home({ go }: { go: (v: View) => void }) {
       {error && <div className="error" role="alert"><p>{error}</p><button onClick={() => location.reload()}>Recharger</button></div>}
       {!courses && !error && <div className="loading" role="status"><div className="spinner" /><p>Chargement des cours…</p></div>}
       {shown.map((c) => {
+        const name = c.title.replace(/^S\d\s+\w+\s+-\s+/, "").replace(/^ouvert aux optant·es\s+-\s+/i, "")
         const started = c.topics.filter((x) => topicStats(x.id).seen > 0).length
         return (
           <details key={c.id} className="course" open={!!q || shown.length === 1}>
             <summary>
-              <span className="ico" aria-hidden="true">{iconFor(c.title)}</span>
-              <span className="name">{c.title.replace(/^S\d\s+\w+\s+-\s+/, "").replace(/^ouvert aux optant·es\s+-\s+/i, "")}</span>
+              <span className="ico" aria-hidden="true" style={{ background: hue(c.title) }}>{name.charAt(0).toUpperCase()}</span>
+              <span className="name">{name}</span>
               <small>{started}/{c.topics.length} commencé{started > 1 ? "s" : ""}</small>
             </summary>
             <ul>{c.topics.map((x) => <TopicRow key={x.id} x={x} go={go} />)}</ul>

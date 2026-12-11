@@ -116,3 +116,6 @@ button.big small { font-weight: 400; opacity: .85; }
 .bilan { text-align: left; background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--accent);
   border-radius: var(--radius); padding: 12px 16px; margin: 14px 0; max-width: 60ch; margin-inline: auto; }
 .bilan h4 { margin: 0 0 6px; font-size: .9rem; } .bilan p { margin: 0; line-height: 1.55; } .muted { color: var(--muted); }
+
+.course summary .ico { width: 30px; height: 30px; border-radius: 8px; color: #fff; display: inline-grid; place-items: center;
+  font-size: .95rem; font-weight: 700; flex-shrink: 0; }
