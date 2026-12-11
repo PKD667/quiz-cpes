@@ -237,10 +237,10 @@ TEMPLATE = """Rédige en français la fiche d'étude du sujet « {title} » à p
 ## Faits, chiffres, dates, formules
 (TOUS les nombres, dates, noms d'auteurs, formules du cours ; ne rien arrondir ni inventer)
 ## Schémas
-(pour chaque figure utile : « p.N : ce qu'elle montre et ce qu'on doit en conclure »)
+(pour chaque figure utile : « p.N : ce qu'elle montre » — décris seulement ce qui est visible ou écrit sur la page, sans conclusion ni interprétation que le cours n'énonce pas)
 ## Pièges et controverses
 (UNIQUEMENT ce que le cours lui-même signale comme piège, erreur fréquente ou débat, avec sa page ; \
-si le cours n'en dit rien, écris exactement « Le cours ne signale pas de piège particulier. »)
+si le cours n'en dit rien, OMETS entièrement cette section, titre compris)
 
 Longueur visée : {target} tokens, maximum absolu {cap}. Chaque affirmation doit se trouver dans le texte joint ; \
 cite la page entre parenthèses (p.N) en fin de puce. Si une valeur est illisible, écris « illisible » dans cette seule puce, ne devine pas, et ne remplis pas la fiche de remarques \
@@ -248,6 +248,23 @@ sur la lisibilité. Règles de rédaction : la fiche est lue par un étudiant ; 
 le « texte joint », « le texte », « la transcription » ou les « blocs [FIGURE] » ; n'ajoute aucune conclusion, exemple ou \
 mise en garde absents du cours ; recopie les formules exactement (en LaTeX entre $ ou $$) ; écris uniquement en français \
 (pas d'autre langue, sauf les termes anglais que le cours emploie) ; relis chaque formule et chaque nombre avant de répondre."""
+
+
+NOTE_RE = re.compile(r"illisible|texte joint|le texte fourni|transcription|\bOCR\b|lecture incertaine|filigrane|watermark", re.I)
+
+
+def scrub(md: str) -> str:
+    """Drop working notes the model leaves in a fiche (unreadable-value remarks, mentions of the attached text) and
+    a Pièges section that has no real content. Headings are never removed except an empty Pièges section."""
+    lines = [l for l in md.split("\n") if l.startswith("#") or not NOTE_RE.search(l)]
+    out = "\n".join(lines)
+    head, sep, tail = out.partition("## Pièges et controverses")
+    if sep:
+        body = [l for l in tail.split("\n") if l.strip() and not re.search(r"ne signale pas de piège|aucun piège", l, re.I)]
+        if not any(l.strip().startswith(("-", "*")) or len(l.strip()) > 40 for l in body):
+            return head.rstrip() + "\n"
+        out = head + sep + "\n" + "\n".join(l for l in tail.split("\n") if not re.search(r"ne signale pas de piège", l, re.I))
+    return out
 
 
 def draft_one(d, meta, i, t, feedback=None, revisions=0):
@@ -263,8 +280,13 @@ def draft_one(d, meta, i, t, feedback=None, revisions=0):
     def check(out):
         if not out.lstrip().startswith("## À retenir"): return "format: must start with '## À retenir'"
         if est_tokens(out) > MAX_TOKENS: return f"too long: ~{est_tokens(out)} tokens"
+        for h in ("## Définitions", "## Faits, chiffres, dates, formules", "## Schémas"):
+            if h not in out: return f"truncated or malformed: missing '{h}'"
+        last = out.strip().split("\n")[-1]
+        if last.startswith("#"): return "truncated: ends on a heading"
         return None
     m, out = ladder(TEXT, prompt, ["source.md"], cwd=td, check=check)
+    out = scrub(out)
     write(td / "draft.md", out.strip() + "\n")
     st = {"id": tid, "doc": meta["id"], "rel": meta["rel"], "title": t["title"],
           "first": t["first"], "last": t["last"], "concepts": t.get("concepts", []),
@@ -326,8 +348,11 @@ def load_verdict(vf: Path):
 def cmd_apply(a):
     build = Path(a.build); out = Path(a.out); out.mkdir(exist_ok=True)
     c = {"accepted": 0, "redrafted": 0, "quarantined": 0, "waiting": 0, "invalid": 0}
+    redo = []
     for sf in sorted((build / "topics").glob("*/state.json")):
         st = json.loads(sf.read_text()); td = sf.parent
+        if a.only and not re.search(a.only, st["rel"]):
+            continue
         vf = build / "review" / f"{st['id']}.verdict.json"
         if st["status"] != "drafted":
             continue
@@ -352,20 +377,29 @@ def cmd_apply(a):
             st["status"] = "quarantined"; c["quarantined"] += 1
             fail(f"quarantined {st['id']}", f"{st['title']}: rejected {st['revisions']+1} times")
         else:
-            d = build / st["doc"]
-            plan = json.loads((d / "plan.json").read_text())["topics"]
-            i = int(st["id"].rsplit("-", 1)[1])
-            fb = "\n".join(f"- {x}" for x in v.get("issues", [])) or str(v["reason"])
-            meta = json.loads((d / "meta.json").read_text())
-            n = st["revisions"] + 1
-            try:
-                draft_one(d, meta, i, plan[i - 1], feedback=fb, revisions=n)
-            except RuntimeError as e:
-                fail(f"redraft {st['id']}", e); continue
-            # only now is the verdict consumed; the old draft is kept next to it
-            vf.rename(td / f"verdict.rev{n-1}.json"); c["redrafted"] += 1
+            redo.append((st, td, vf, v))
             continue
         write(sf, json.dumps(st, ensure_ascii=False, indent=1))
+
+    def redraft(job):
+        st, td, vf, v = job
+        d = build / st["doc"]
+        plan = json.loads((d / "plan.json").read_text())["topics"]
+        i = int(st["id"].rsplit("-", 1)[1])
+        fb = "\n".join(f"- {x}" for x in v.get("issues", [])) or str(v["reason"])
+        meta = json.loads((d / "meta.json").read_text())
+        n = st["revisions"] + 1
+        try:
+            draft_one(d, meta, i, plan[i - 1], feedback=fb, revisions=n)
+        except RuntimeError as e:
+            fail(f"redraft {st['id']}", e); return 0
+        # only now is the verdict consumed; the old draft is kept next to it
+        vf.rename(td / f"verdict.rev{n-1}.json")
+        return 1
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max(1, a.jobs)) as ex:
+        c["redrafted"] = sum(ex.map(redraft, redo))
     print(json.dumps(c))
 
 

@@ -99,7 +99,7 @@ function Home({ go }: { go: (v: View) => void }) {
           <details key={c.id} className="course" open={!!q || shown.length === 1}>
             <summary>
               <span className="ico" aria-hidden="true">{iconFor(c.title)}</span>
-              <span className="name">{c.title.replace(/^S\d\s+\w+\s+-\s+/, "")}</span>
+              <span className="name">{c.title.replace(/^S\d\s+\w+\s+-\s+/, "").replace(/^ouvert aux optant·es\s+-\s+/i, "")}</span>
               <small>{started}/{c.topics.length} commencé{started > 1 ? "s" : ""}</small>
             </summary>
             <ul>{c.topics.map((x) => <TopicRow key={x.id} x={x} go={go} />)}</ul>
