@@ -38,4 +38,4 @@ still press "J'avais juste".
 
 `deploy/install.sh` copies the code and the published topics to `pkd@camarade:~/code/quiz-cpes`, builds the front end there,
 and (re)starts `quiz-cpes.service` as a systemd user unit. Model, embedding model and context are set in the unit
-(`QUIZ_MODEL=lfm3`, `QUIZ_EMBED_MODEL=embed`, `QUIZ_CTX=4096`). Logs: `ssh pkd@camarade journalctl --user -u quiz-cpes`.
+(`QUIZ_MODEL=lfm3`, `QUIZ_EMBED_MODEL=embed`, `QUIZ_CTX=128000`). Logs: `ssh pkd@camarade journalctl --user -u quiz-cpes`.

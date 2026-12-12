@@ -101,7 +101,9 @@ the `servers` repo. On camarade it talks to the fleet router on `127.0.0.1:8081`
 model `lfm3`, free-text answers are graded by its `embed` model. `/home` on camarade is NFS (root cannot write it), so the install
 script logs in as `pkd@camarade`; the build runs there too.
 
-`lfm3` has a 4096-token context on the router, so for small-context models (`QUIZ_CTX`, default 4096) the server:
+The router runs `lfm3` with its full 128000-token context (servers repo, `services/llm/default.nix`: q8_0 KV cache, vision
+projector on the CPU, 2981 MiB on the GTX 980). The window of fiche sent per call is still capped at 12000 characters so that
+prefill (about 335 tok/s) stays short. At any context size the server:
 - sends a window of the fiche (a random contiguous slice with its section heading), asks for at most 4 questions per call, and uses a
   short prompt (`USER_SMALL`) with a placeholder skeleton (the model copies worked examples);
 - uses **grammar-constrained decoding**: llama.cpp (the router) turns a JSON schema into a grammar (`response_format: json_schema`),
@@ -115,8 +117,7 @@ script logs in as `pkd@camarade`; the build runs there too.
 
 Measured on camarade (lfm3, same 5 topics): free-form JSON prompt 9 of 20 valid questions; constrained decoding 16 of 20. On 8
 other topics 27 of 32. Cached questions are keyed by `PROMPT_VERSION` (now 2), so changing the generator purges them at start.
-Remaining failures are the model's own slips (duplicate options, a correct option repeated in the question). A larger context or
-a stronger model declared on the router would improve question quality further.
+Remaining failures are the model's own slips (duplicate options, a correct option repeated in the question).
 
 ## Open decisions
 

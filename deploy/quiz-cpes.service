@@ -11,7 +11,7 @@ Environment=QUIZ_DB=%h/.local/share/quiz-cpes/quiz.sqlite
 Environment=QUIZ_AI_URL=http://127.0.0.1:8081
 Environment=QUIZ_MODEL=lfm3
 Environment=QUIZ_EMBED_MODEL=embed
-Environment=QUIZ_CTX=4096
+Environment=QUIZ_CTX=128000
 Environment=HOST=127.0.0.1
 Environment=PORT=8787
 ExecStartPre=/run/current-system/sw/bin/mkdir -p %h/.local/share/quiz-cpes

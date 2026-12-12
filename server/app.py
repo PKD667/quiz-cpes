@@ -290,7 +290,7 @@ NOTE_LINE = re.compile(r"ne signale pas|aucun piège|illisible|texte joint|trans
 PAGE_AT_END = re.compile(r"\s*\(p\.(\d+)(?:\s*[-–]\s*\d+)?\)\s*[.;]?\s*$")
 
 
-def candidates(text: str, cap: int = 60):
+def candidates(text: str, cap: int = 80):
     """The lines of a window a model may quote, cleaned of bullets and page marks -> {quote: page}. Quotes taken from
     this list are verbatim by construction."""
     out = {}
@@ -527,15 +527,17 @@ class Generator:
     def __init__(self, url, model, ctx=None):
         self.url, self.model = url.rstrip("/"), model
         self.ctx = int(ctx or os.environ.get("QUIZ_CTX", "4096"))          # the router's context for this model
-        small = self.ctx < 8192
-        self.max_out = 1400 if small else 4000
+        # Grammar-constrained decoding at every context size. QUIZ_FREEFORM=1 selects the free-form prompt (the one that can draw
+        # figures), for a model strong enough to follow it: lfm3 is not (9 of 20 valid questions against 16 of 20).
+        small = self.constrained = os.environ.get("QUIZ_FREEFORM") != "1"
+        self.max_out = 2000 if small else 4000
         self.max_n = 4 if small else GEN_BATCH
-        self.chars = int(max(2500, (self.ctx - 3000) * 2.8)) if small else 10 ** 9
+        self.chars = int(min(12000, max(2500, (self.ctx - 3000) * 2.8))) if small else 10 ** 9   # 12000 chars ~ 4k tokens: prefill stays ~15 s
         self.slots = threading.Semaphore(int(os.environ.get("QUIZ_CONCURRENCY", "1")))   # one GPU
         self.verdict_slot = threading.Semaphore(2)    # short call: never queued behind long question generation
 
     def call(self, messages, plain=False, schema=None, temp=None):
-        req_body = {"model": self.model, "messages": messages, "temperature": temp if temp is not None else 0.4 if plain else (0.3 if self.ctx < 8192 else 0.6),
+        req_body = {"model": self.model, "messages": messages, "temperature": temp if temp is not None else 0.4 if plain else (0.3 if self.constrained else 0.6),
                     "max_tokens": 500 if plain else self.max_out}
         if schema:
             req_body["response_format"] = {"type": "json_schema", "json_schema": {"name": "questions", "strict": True, "schema": schema}}
@@ -579,7 +581,7 @@ class Generator:
         pages, schema, n = {}, None, min(n, self.max_n)
         try:
             body = window(topic["body"], self.chars)
-            small = self.ctx < 8192
+            small = self.constrained
             if small:
                 pages = candidates(body)
                 schema = schema_small(n, pages, v["fact"])

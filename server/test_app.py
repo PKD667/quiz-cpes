@@ -1,7 +1,8 @@
 """Backend tests: python3 -m unittest server/test_app.py  (stdlib only, fake AI endpoint)."""
-import json, math, sys, tempfile, zlib, threading, unittest, urllib.request, urllib.error
+import json, math, os, sys, tempfile, zlib, threading, unittest, urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
 import app as A
@@ -320,9 +321,15 @@ class Window(unittest.TestCase):
 
     def test_small_context_clamps_generation(self):
         g = A.Generator("http://x", "m", ctx=4096)
-        self.assertEqual((g.max_n, g.max_out), (4, 1400)); self.assertLess(g.chars, 5000)
-        big = A.Generator("http://x", "m", ctx=32768)
-        self.assertEqual(big.max_n, A.GEN_BATCH); self.assertGreater(big.chars, 10 ** 6)
+        self.assertEqual((g.max_n, g.max_out), (4, 2000)); self.assertLess(g.chars, 5000)
+        mid = A.Generator("http://x", "m", ctx=16384)
+        self.assertEqual(mid.chars, 12000, "a 16k window is capped so prefill stays short"); self.assertEqual(mid.max_n, 4)
+        full = A.Generator("http://x", "m", ctx=128000)
+        self.assertTrue(full.constrained, "a large context keeps constrained decoding")
+        self.assertEqual((full.max_n, full.chars), (4, 12000))
+        with mock.patch.dict(os.environ, {"QUIZ_FREEFORM": "1"}):
+            free = A.Generator("http://x", "m", ctx=128000)
+        self.assertEqual(free.max_n, A.GEN_BATCH); self.assertGreater(free.chars, 10 ** 6)
 
 
 class SnapQuote(unittest.TestCase):
