@@ -119,3 +119,7 @@ button.big small { font-weight: 400; opacity: .85; }
 
 .course summary .ico { width: 30px; height: 30px; border-radius: 8px; color: #fff; display: inline-grid; place-items: center;
   font-size: .95rem; font-weight: 700; flex-shrink: 0; }
+
+.prefs { display: flex; flex-wrap: wrap; gap: .75rem 1.5rem; border: 0; padding: 0; margin: 0 0 1rem; }
+.prefs legend { position: absolute; left: -9999px; }
+.prefs select { font: inherit; padding: .4rem .5rem; border-radius: .5rem; max-width: 100%; }

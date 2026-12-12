@@ -102,22 +102,24 @@ model `lfm3`, free-text answers are graded by its `embed` model. `/home` on cama
 script logs in as `pkd@camarade`; the build runs there too.
 
 The router runs `lfm3` with its full 128000-token context (servers repo, `services/llm/default.nix`: q8_0 KV cache, vision
-projector on the CPU, 2981 MiB on the GTX 980). The window of fiche sent per call is still capped at 12000 characters so that
-prefill (about 335 tok/s) stays short. At any context size the server:
-- sends a window of the fiche (a random contiguous slice with its section heading), asks for at most 4 questions per call, and uses a
-  short prompt (`USER_SMALL`) with a placeholder skeleton (the model copies worked examples);
-- uses **grammar-constrained decoding**: llama.cpp (the router) turns a JSON schema into a grammar (`response_format: json_schema`),
-  so the model cannot produce a malformed question. The schema (`schema_small`) fixes question 1..n's type by position (single,
-  single, multiple, input), the exact number of right and wrong answers, length bounds, and makes `quote` an **enum of the real
-  lines of its own slice of the window**: every evidence quote is verbatim by construction, the page comes from the chosen line,
-  and two questions of a batch cannot quote the same line. The model writes quote, question, answer, wrong answers, explanation;
-  the server (`expand`) shuffles the options and computes the indices, so it never counts indices;
-- repairs `\frac` written with one backslash inside JSON (decoded as a form feed) and rejects non-Latin scripts, questions that need
-  the fiche in front of the student ("cette section", "la fiche"), placeholder options ("Réponse 1"), and answers quoted in the question.
+projector on the CPU, 2981 MiB on the GTX 980).
 
-Measured on camarade (lfm3, same 5 topics): free-form JSON prompt 9 of 20 valid questions; constrained decoding 16 of 20. On 8
-other topics 27 of 32. Cached questions are keyed by `PROMPT_VERSION` (now 2), so changing the generator purges them at start.
-Remaining failures are the model's own slips (duplicate options, a correct option repeated in the question).
+What the model is given for one generation:
+- the **whole fiche** (they are under 10k tokens), its course name and concepts;
+- the **number** of questions (3, 5 or 8 per series) and the **level** (`facile`, `moyen`, `difficile`) with its definition;
+- three **worked examples** written for that level, one per question type, on a subject that is in no course;
+- the questions already asked (up to 40), not to be repeated.
+
+**Grammar-constrained decoding** (llama.cpp turns a JSON schema into a grammar): question types are fixed by position, the number
+of right and wrong answers is exact, and evidence lines are an enum of the real lines of the fiche, so they are verbatim. The
+model writes the question first and cites its 1 to 3 supporting lines after (`cite_after`); the server shuffles the options.
+`QUIZ_FREEFORM=1` selects the unconstrained prompt (figures), for a model able to follow it.
+
+**Streaming**: `POST /quiz/questions` answers in NDJSON. The server reads the model's reply as it is written, cuts out each
+question object as soon as it closes, validates and caches it, and sends it on. Generation runs in a job per (topic, level) that
+outlives the request; other readers follow the same job.
+
+Cached questions are keyed by `PROMPT_VERSION` and level.
 
 ## Open decisions
 
@@ -131,5 +133,9 @@ windows; questions are then scored blind by Haiku judges (clarity, correctness, 
 Results on lfm3 (4k context, 12 topics × 4 questions per variant, mean of the four scores): base 2.45, rules (long quality criteria
 in the system prompt) 2.34, few-shot dialog 2.58–2.69, few-shot + a `fact` field written before the question 2.57–2.60, forced
 question stems (grammar `pattern`) 2.45–2.47 (hurts clarity), hotter sampling 2.44. Valid questions out of 48: 41 / 37 / 33 / 41 / 43.
-Default: `shots_fact` (best yield of well-rated questions). Prompt wording moves the mean by about 0.1–0.2 and depth stays near 1.7:
+Default then: `shots_fact`. Prompt wording moves the mean by about 0.1–0.2 and depth stays near 1.7:
 the ceiling is the 4B model with a 4k context, not the wording. Also added: reject questions that reuse 8 consecutive words of the quote.
+
+Later round, whole fiche in the prompt, three examples per level (12 topics x 4 questions; valid of 48 / mean / depth):
+one line chosen first 42 / 2.63 / 1.79; 2-3 linked lines 43 / 2.65 / 1.93; question first then cite 44 / 2.66 / 1.93 (default);
+two passes (draft, then refine) 28 / 2.25 / 1.96, removed: the second pass damages drafts from a model this small.

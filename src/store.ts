@@ -82,3 +82,26 @@ export const getLast = (): { topic: string; title: string } | null => {
     return null
   }
 }
+
+// What the student asks for: how many questions per series, and how hard.
+export type Level = "facile" | "moyen" | "difficile"
+export type Prefs = { n: number; level: Level }
+const PREFS = "quiz-cpes/prefs"
+export const getPrefs = (): Prefs => {
+  try {
+    const v = JSON.parse(localStorage.getItem(PREFS) ?? "{}") as Partial<Prefs>
+    return {
+      n: [3, 5, 8].includes(v.n as number) ? (v.n as number) : 5,
+      level: v.level === "facile" || v.level === "difficile" ? v.level : "moyen",
+    }
+  } catch {
+    return { n: 5, level: "moyen" }
+  }
+}
+export const setPrefs = (p: Prefs) => {
+  try {
+    localStorage.setItem(PREFS, JSON.stringify(p))
+  } catch (e) {
+    console.warn("preferences could not be saved", e)
+  }
+}

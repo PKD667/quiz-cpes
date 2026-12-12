@@ -2,7 +2,7 @@ import { Component, useEffect, useMemo, useState, type ReactNode } from "react"
 import * as api from "./api"
 import { Session } from "./Session"
 import { Doc } from "./rich"
-import { getLast, saveFailed, topicStats, totals } from "./store"
+import { getLast, saveFailed, topicStats, totals, getPrefs, setPrefs, type Prefs } from "./store"
 import type { Course, Fiche, TopicInfo } from "./types"
 
 type View = { k: "home" } | { k: "quiz"; topic: string; title: string } | { k: "review" } | { k: "fiche"; id: string }
@@ -50,6 +50,8 @@ function Home({ go }: { go: (v: View) => void }) {
   const [courses, setCourses] = useState<Course[] | null>(null)
   const [error, setError] = useState("")
   const [q, setQ] = useState("")
+  const [prefs, setState] = useState<Prefs>(getPrefs)
+  const update = (p: Prefs) => { setState(p); setPrefs(p) }
   useEffect(() => { api.topics().then(setCourses).catch((e: Error) => setError(e.message)) }, [])
   const t = totals()
   const last = getLast()
@@ -86,6 +88,24 @@ function Home({ go }: { go: (v: View) => void }) {
           <span><b>{t.seen}</b> questions vues</span><span><b>{t.mastered}</b> maîtrisées</span>
         </p>
       )}
+
+      <fieldset className="prefs">
+        <legend>Tes questions</legend>
+        <label>Niveau{" "}
+          <select value={prefs.level} onChange={(e) => update({ ...prefs, level: e.target.value as Prefs["level"] })}>
+            <option value="facile">Facile : définitions</option>
+            <option value="moyen">Moyen : comprendre et appliquer</option>
+            <option value="difficile">Difficile : relier et raisonner</option>
+          </select>
+        </label>
+        <label>Par série{" "}
+          <select value={prefs.n} onChange={(e) => update({ ...prefs, n: Number(e.target.value) })}>
+            <option value={3}>3 questions</option>
+            <option value={5}>5 questions</option>
+            <option value={8}>8 questions</option>
+          </select>
+        </label>
+      </fieldset>
 
       <input className="search" type="search" placeholder="Chercher un sujet ou une notion…" value={q}
         onChange={(e) => setQ(e.target.value)} aria-label="Chercher un sujet ou une notion" />

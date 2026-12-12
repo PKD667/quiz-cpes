@@ -9,7 +9,8 @@ Serves topic files and generates questions on demand through an OpenAI-compatibl
   GET  /quiz/topics/<id>         the study file of one topic
   POST /quiz/grade               {"topic", "id", "answer"} -> {ok, close, score, method, expected}
   POST /quiz/verdict             {"items": [{"topic", "id", "ok"}]} -> {"text": short paragraph on what to study}
-  POST /quiz/questions           {"topic": id, "n": 5, "seen": [question ids]} -> {"questions": [...]}
+  POST /quiz/questions           {"topic": id, "n": 5, "difficulty": "moyen", "seen": [question ids]} -> NDJSON, one line per
+                                 question as soon as it exists ({"question": ...}), then {"done": true} or {"error": ...}
   GET  /*                        the built front end (QUIZ_STATIC), SPA fallback
 
 Question (what the client receives):
@@ -26,7 +27,7 @@ import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-PROMPT_VERSION = "3"
+PROMPT_VERSION = "4"
 MAX_N = 10
 GEN_BATCH = 6
 SVG_MAX = 8000
@@ -158,7 +159,7 @@ def norm(s: str) -> str:
     return re.sub(r"[\s$*_`#>\[\]]+", "", s)
 
 
-REF_RE = re.compile(r"fait\s+à\s+retenir|cette\s+section|cette\s+fiche|la\s+fiche|ce\s+passage|le\s+texte|cette\s+diapositive|la\s+diapositive|ci-dessus|cette\s+question|sur\s+lesquels?\s+porte", re.I)
+REF_RE = re.compile(r"fait\s+à\s+retenir|cette\s+section|cette\s+fiche|la\s+fiche|ce\s+passage|le\s+texte|diapositives?|les\s+diapos|ci-dessus|cette\s+question|sur\s+lesquels?\s+porte", re.I)
 FOREIGN_RE = re.compile("[\u0400-\u04ff\u0590-\u06ff\u0e00-\u0e7f\u3000-\u9fff\uac00-\ud7af]")
 PLACEHOLDER_RE = re.compile(r"^\s*(réponse|réponses|fausse|bonne|erreur|option|proposition)\s*\d*\s*$|<[^>]{0,40}>", re.I)
 
@@ -181,8 +182,11 @@ def validate(q: dict, topic: dict):
         raise ValueError("prompt/explanation missing")
     if FOREIGN_RE.search(prompt + expl + json.dumps(q.get("options") or q.get("accept") or [], ensure_ascii=False)):
         raise ValueError("text in another script")
-    if run_copied(prompt, str(q.get("evidence", {}).get("quote", ""))):
+    ev0 = q.get("evidence") or {}
+    if any(run_copied(prompt, str(x.get("quote", ""))) for x in [ev0, *(ev0.get("more") or [])] if isinstance(x, dict)):
         raise ValueError("question copies the quote")
+    if any(len(re.findall(r"(?<!\\)\$", str(x))) % 2 for x in [prompt, *(q.get("options") or [])]):
+        raise ValueError("unbalanced maths delimiter")
     if REF_RE.search(unicodedata.normalize("NFC", prompt).replace("\u00a0", " ")):
         raise ValueError("question depends on seeing the fiche")
     ev = q.get("evidence") or {}
@@ -198,6 +202,10 @@ def validate(q: dict, topic: dict):
     if len(prompt) > 700 or len(expl) > 900:
         raise ValueError("prompt or explanation too long")
     out = {"type": t, "prompt": prompt, "explanation": expl, "evidence": {"quote": quote, "page": page}}
+    more = [{"quote": m["quote"], "page": m.get("page")} for m in ev.get("more") or []
+            if isinstance(m, dict) and isinstance(m.get("quote"), str) and len(m["quote"]) <= 300 and norm(m["quote"]) in norm(topic["body"])]
+    if more:
+        out["evidence"]["more"] = more[:2]
     if t in ("single", "multiple"):
         opts = q.get("options")
         if not isinstance(opts, list) or not 3 <= len(opts) <= 6 or not all(isinstance(o, str) and o.strip() for o in opts):
@@ -264,12 +272,16 @@ La figure doit être cohérente avec l'énoncé. Si tu n'es pas sûr de la dessi
 
 
 # For small-context models (the fleet's LFM3): shorter, one worked example, no figures.
-USER_SMALL = """Fiche de cours (titre : {title}) :
+USER_SMALL = """Cours : {course}
+Notions de la fiche : {concepts}
+Fiche de cours (titre : {title}) :
 <<<
 {body}
 >>>
 
-À partir de cette fiche, écris {n} questions de QCM en français pour un étudiant ({mix}). Pour CHAQUE question, écris les champs dans cet ordre :
+À partir de cette fiche, écris {n} questions de QCM en français pour un étudiant ({mix}).
+Niveau demandé : {level}
+Pour CHAQUE question, écris les champs dans cet ordre :
 1. "quote" : la phrase de la fiche qui contient le fait sur lequel porte la question (tu ne peux choisir que parmi les phrases de la fiche) ;
 2. "question" : une question complète sur ce fait, qui se comprend SANS la fiche sous les yeux (jamais « cette section », « le fait à retenir », « la fiche », « le texte »). Elle commence par un mot interrogatif (Quel, Quelle, Quels, Combien, Pourquoi, Comment, Que, À quoi, Dans quel cas) et finit par « ? ». Elle ne contient pas la réponse ;
 3. "answer" : la bonne réponse, courte (moins de 12 mots) ;
@@ -290,7 +302,7 @@ NOTE_LINE = re.compile(r"ne signale pas|aucun piège|illisible|texte joint|trans
 PAGE_AT_END = re.compile(r"\s*\(p\.(\d+)(?:\s*[-–]\s*\d+)?\)\s*[.;]?\s*$")
 
 
-def candidates(text: str, cap: int = 80):
+def candidates(text: str, cap: int = 220):
     """The lines of a window a model may quote, cleaned of bullets and page marks -> {quote: page}. Quotes taken from
     this list are verbatim by construction."""
     out = {}
@@ -315,29 +327,42 @@ def candidates(text: str, cap: int = 80):
 TYPES = {1: ["single"], 2: ["single", "input"], 3: ["single", "multiple", "input"]}
 
 
-def schema_small(n: int, quotes, fact: bool = False):
-    """JSON schema for llama.cpp's grammar-constrained decoding. Question i has a FIXED type and may only quote from its own
-    slice of the fiche's real lines, so a batch cannot repeat itself; counts of right and wrong answers are exact."""
+def schema_small(n: int, quotes, fact: bool = False, mode: str = "line"):
+    """JSON schema for llama.cpp's grammar-constrained decoding. Question i has a FIXED type; counts of right and wrong answers
+    are exact; evidence lines are an enum of real lines of the fiche, so they are verbatim by construction. Modes:
+    line  - one line chosen first, from the question's own slice (a batch cannot repeat itself);
+    link  - 2 or 3 lines of its slice chosen first, for questions that relate facts;
+    after - the question is written from the whole fiche, then 1 to 3 supporting lines are cited."""
     quotes = list(quotes)
     n = max(1, min(n, len(quotes))) if len(quotes) >= 3 else n
-    kinds = TYPES.get(n) or ["single", "single", "multiple", "input"][:n]
+    kinds = TYPES.get(n) or [("single", "single", "multiple", "input")[i % 4] for i in range(n)]
     s_ = lambda lo, hi: {"type": "string", "minLength": lo, "maxLength": hi}
     wrong = lambda k: {"type": "array", "minItems": k, "maxItems": k, "items": s_(1, 120)}
+    arr = lambda items, lo, hi: {"type": "array", "minItems": lo, "maxItems": hi, "items": items}
     per = max(1, len(quotes) // n)
+    enum = len(quotes) >= 3
 
     def obj(i, kind):
         group = quotes[i * per:(i + 1) * per] if i < n - 1 else quotes[i * per:]
-        quote = {"enum": group} if len(group) >= 1 and len(quotes) >= 3 else s_(30, 250)
+        line = {"enum": group} if group and enum else s_(30, 250)
         extra, req = {"single": ({"answer": s_(1, 120), "wrong": wrong(3)}, ["answer", "wrong"]),
-                      "multiple": ({"answers": {"type": "array", "minItems": 2, "maxItems": 2, "items": s_(1, 120)}, "wrong": wrong(2)},
-                                   ["answers", "wrong"]),
+                      "multiple": ({"answers": arr(s_(1, 120), 2, 2), "wrong": wrong(2)}, ["answers", "wrong"]),
                       "input": ({"answer": s_(1, 80)}, ["answer"])}[kind]
         pre = {"fact": s_(15, 200)} if fact else {}
-        return {"type": "object", "additionalProperties": False, "required": ["type", "quote", *pre, "question", *req, "why"],
-                "properties": {"type": {"const": kind}, "quote": quote, **pre, "question": s_(15, 240),
-                               **extra, "why": s_(10, 300)}}
-    return {"type": "object", "additionalProperties": False, "required": ["questions"], "properties": {"questions": {
+        body = {**pre, "question": s_(15, 240), **extra, "why": s_(10, 300)}
+        if mode == "after":
+            body["quotes"] = arr({"$ref": "#/$defs/line"}, 1, 3)
+            props = {"type": {"const": kind}, **body}
+        elif mode == "link":
+            props = {"type": {"const": kind}, "quotes": arr(line, min(2, len(group) or 1) if enum else 2, 3), **body}
+        else:
+            props = {"type": {"const": kind}, "quote": line, **body}
+        return {"type": "object", "additionalProperties": False, "required": list(props), "properties": props}
+    out = {"type": "object", "additionalProperties": False, "required": ["questions"], "properties": {"questions": {
         "type": "array", "minItems": n, "maxItems": n, "prefixItems": [obj(i, k) for i, k in enumerate(kinds)]}}}
+    if mode == "after":
+        out["$defs"] = {"line": {"enum": quotes} if enum else s_(30, 250)}
+    return out
 
 
 CTRL = {"\x08": "\\b", "\x0c": "\\f", "\x0b": "\\v", "\t": "\\t", "\r": "\\r", "\n": "\\n"}
@@ -362,8 +387,13 @@ def expand(item: dict, rnd=random, pages=None) -> dict:
         return item
     item = unctrl(item)
     t = item.get("type")
+    if isinstance(item.get("quotes"), list) and item["quotes"]:
+        lines = list(dict.fromkeys(item["quotes"]))
+        item = {**item, "quote": lines[0], "also": lines[1:]}
     q = {"type": t, "prompt": str(item["question"]).strip(), "explanation": str(item.get("why") or "").strip(),
          "evidence": {"quote": item.get("quote"), "page": (pages or {}).get(item.get("quote"), item.get("page"))}}
+    if item.get("also"):
+        q["evidence"]["more"] = [{"quote": x, "page": (pages or {}).get(x)} for x in item["also"]]
     if t == "input":
         a = str(item["answer"]).strip()
         q["accept"] = [a.lower()]
@@ -389,22 +419,54 @@ Une bonne question :
 de même forme et de même longueur que la bonne réponse. Jamais « toutes les réponses », « aucune », ni de proposition absurde.
 À éviter : « Quel est le fait à retenir ? », « Que dit la fiche ? », une question dont l'énoncé contient la réponse, deux questions sur le même fait."""
 
-SHOT_FICHE = """## Gaz parfait
-- Un gaz parfait obéit à la loi $PV = nRT$ (p.3).
-- À température constante, le produit $PV$ est constant : c'est la loi de Boyle-Mariotte (p.3).
-- Un gaz réel s'écarte du modèle à haute pression, car les interactions entre molécules ne sont plus négligeables (p.4)."""
-SHOT_ANSWER = json.dumps({"questions": [
-    {"type": "single", "quote": "À température constante, le produit $PV$ est constant : c'est la loi de Boyle-Mariotte",
-     "question": "On divise par deux le volume d'un gaz parfait à température constante. Que devient sa pression ?",
-     "answer": "Elle double", "wrong": ["Elle est divisée par deux", "Elle reste constante", "Elle est multipliée par quatre"],
-     "why": "À $T$ constante $PV$ est constant : si $V$ est divisé par 2, $P$ est multipliée par 2."},
-    {"type": "single", "quote": "Un gaz réel s'écarte du modèle à haute pression, car les interactions entre molécules ne sont plus négligeables",
-     "question": "Pourquoi le modèle du gaz parfait devient-il inadapté à haute pression ?",
-     "answer": "Les interactions entre molécules ne sont plus négligeables",
-     "wrong": ["Les molécules cessent de bouger", "La température n'est plus définie", "Le volume du gaz devient nul"],
-     "why": "Le modèle suppose des molécules sans interaction ; à haute pression elles sont proches et interagissent."}]}, ensure_ascii=False)
-SHOT_FACT = {"À température constante, le produit $PV$ est constant : c'est la loi de Boyle-Mariotte": "Boyle-Mariotte : à T constante, P et V varient en sens inverse.",
-             "Un gaz réel s'écarte du modèle à haute pression, car les interactions entre molécules ne sont plus négligeables": "Le modèle échoue à haute pression à cause des interactions."}
+LEVELS = {
+    "facile": "facile : vérifier qu'on connaît les définitions, les termes et les faits centraux de la fiche.",
+    "moyen": "moyen : comprendre et appliquer (pourquoi, conséquence, comparaison, cas ou calcul simple).",
+    "difficile": "difficile : relier plusieurs faits de la fiche, raisonner sur un cas nouveau, repérer le piège classique.",
+}
+DEFAULT_LEVEL = "moyen"
+_BOYLE = "À température constante, le produit $PV$ est constant : c'est la loi de Boyle-Mariotte"
+_GP = "Un gaz parfait obéit à la loi $PV = nRT$"
+_REAL = "Un gaz réel s'écarte du modèle à haute pression, car les interactions entre molécules ne sont plus négligeables"
+
+
+def _ex(kind, lines, fact, question, why, **ans):
+    return dict(type=kind, lines=lines, fact=fact, question=question, why=why, **ans)
+
+
+SHOTS = {   # one worked example per question type and per level, on a subject that is in no course sheet
+    "facile": [
+        _ex("single", [_GP], "La loi des gaz parfaits.", "Quelle équation décrit l'état d'un gaz parfait ?",
+            "C'est l'équation d'état qui définit le modèle.", answer="$PV = nRT$", wrong=["$P = nRTV$", "$PT = nRV$", "$V = nRTP$"]),
+        _ex("multiple", [_BOYLE, _GP], "Les grandeurs de la loi.", "Quelles grandeurs apparaissent dans la loi des gaz parfaits ?",
+            "La loi relie pression, volume, quantité de matière et température.", answers=["La pression", "La température"],
+            wrong=["La masse volumique du récipient", "La vitesse de l'observateur"]),
+        _ex("input", [_BOYLE], "Le nom de la loi à température constante.", "Comment s'appelle la loi selon laquelle $PV$ est constant à température constante ?",
+            "C'est la loi de Boyle-Mariotte.", answer="Boyle-Mariotte")],
+    "moyen": [
+        _ex("single", [_BOYLE], "À T constante, P et V varient en sens inverse.",
+            "On divise par deux le volume d'un gaz parfait à température constante. Que devient sa pression ?",
+            "$PV$ est constant : si $V$ est divisé par 2, $P$ est multipliée par 2.", answer="Elle double",
+            wrong=["Elle est divisée par deux", "Elle reste constante", "Elle est multipliée par quatre"]),
+        _ex("multiple", [_REAL], "Les limites du modèle.", "Dans quelles situations le modèle du gaz parfait devient-il douteux ?",
+            "Les molécules proches interagissent, ce que le modèle néglige.", answers=["Gaz très comprimé", "Molécules très proches les unes des autres"],
+            wrong=["Gaz très dilué", "Molécules très éloignées"]),
+        _ex("input", [_GP], "Calcul de la quantité de matière.", "Quelle expression donne la quantité de matière $n$ d'un gaz parfait ?",
+            "On isole $n$ dans $PV = nRT$.", answer="PV/RT")],
+    "difficile": [
+        _ex("single", [_BOYLE, _REAL], "Boyle-Mariotte hérite de la limite du gaz parfait.",
+            "Pourquoi un piston très comprimé ne suit-il plus la relation $PV$ constant, même à température constante ?",
+            "Boyle-Mariotte découle du gaz parfait, qui suppose des molécules sans interaction.",
+            answer="Les interactions entre molécules ne sont plus négligeables",
+            wrong=["La température n'est plus définie à haute pression", "La quantité de matière diminue", "Le volume devient indépendant de la pression"]),
+        _ex("multiple", [_GP, _BOYLE], "Effets combinés sur P.", "Quelles transformations d'un gaz parfait doublent sa pression ?",
+            "$P = nRT/V$ : doubler $n$ à $T$ et $V$ fixés, ou diviser $V$ par deux à $n$ et $T$ fixés.",
+            answers=["Doubler $n$ à $T$ et $V$ constants", "Diviser $V$ par deux à $n$ et $T$ constants"],
+            wrong=["Doubler $V$ à $n$ et $T$ constants", "Diviser $T$ par deux à $n$ et $V$ constants"]),
+        _ex("input", [_GP, _BOYLE], "Raisonnement sur T et V.",
+            "Un gaz parfait enfermé voit sa température absolue et son volume doubler. Par quel facteur sa pression est-elle multipliée ?",
+            "$P = nRT/V$ : les deux doublements se compensent.", answer="1")],
+}
 
 
 def with_fact(user: str) -> str:
@@ -414,31 +476,59 @@ def with_fact(user: str) -> str:
     return user.replace('"question":"<question ?>"', '"fact":"<fait testé>","question":"<question ?>"')
 
 
+QUOTE_RULE = '1. "quote" : la phrase de la fiche qui contient le fait sur lequel porte la question (tu ne peux choisir que parmi les phrases de la fiche) ;'
+
+
+def with_link(user: str) -> str:
+    user = user.replace(QUOTE_RULE, '1. "quotes" : 2 ou 3 phrases de la fiche qui traitent du MÊME sujet ; la question doit les RELIER '
+                                    '(cause, conséquence, comparaison, application) ;')
+    return re.sub(r'"quote":"<[^>]*>"', '"quotes":["<phrase>","<phrase liée>"]', user)
+
+
+def with_cite_after(user: str) -> str:
+    """The question is written from the whole fiche; the supporting lines are cited at the end. Apply after with_fact."""
+    user = user.replace(QUOTE_RULE, '1. choisis d\'abord, en considérant TOUTE la fiche, une idée importante à tester (n\'écris rien pour cette étape) ;')
+    user = re.sub(r'(?m)^(6\. "why" : .*)$', lambda m: m.group(1) + '\n7. "quotes" : les 1 à 3 phrases de la fiche qui justifient la réponse.', user)
+    user = re.sub(r'"quote":"<[^>]*>",', "", user)
+    return re.sub(r'"why":"(<[^>]*>)"', r'"why":"\1","quotes":["<phrase de la fiche>"]', user)
+
+
 VARIANTS = {
     "base": dict(system=SYSTEM, user=USER_SMALL, shots=False, fact=False, temp=0.3),
     "rules": dict(system=RULES, user=USER_SMALL, shots=False, fact=False, temp=0.3),
     "shots": dict(system=SYSTEM, user=USER_SMALL, shots=True, fact=False, temp=0.3),
     "rules_shots": dict(system=RULES, user=USER_SMALL, shots=True, fact=False, temp=0.3),
     "rules_shots_fact": dict(system=RULES, user=with_fact(USER_SMALL), shots=True, fact=True, temp=0.3),
+    "link": dict(system=SYSTEM, user=with_fact(with_link(USER_SMALL)), shots=True, fact=True, temp=0.3, mode="link"),
+    "cite_after": dict(system=SYSTEM, user=with_cite_after(with_fact(USER_SMALL)), shots=True, fact=True, temp=0.3, mode="after"),
     "shots_fact": dict(system=SYSTEM, user=with_fact(USER_SMALL), shots=True, fact=True, temp=0.3),
     "rules_shots_hot": dict(system=RULES, user=USER_SMALL, shots=True, fact=False, temp=0.6),
 }
-DEFAULT_VARIANT = os.environ.get("QUIZ_PROMPT", "shots_fact")
+DEFAULT_VARIANT = os.environ.get("QUIZ_PROMPT", "cite_after")
 
 
-def shot_messages(v: dict, user_tpl: str, mix) -> list:
+def shot_messages(v: dict, user_tpl: str, level: str) -> list:
+    """A previous turn showing three good questions of the requested level, in the exact format the variant asks for."""
     if not v["shots"]:
         return []
-    ans = SHOT_ANSWER
-    if v["fact"]:
-        d = json.loads(SHOT_ANSWER)
-        for q in d["questions"]:
-            q2 = {"type": q["type"], "quote": q["quote"], "fact": SHOT_FACT[q["quote"]]}
-            q2.update({k: x for k, x in q.items() if k not in q2})
-            q.clear(); q.update(q2)
-        ans = json.dumps(d, ensure_ascii=False)
-    return [{"role": "user", "content": user_tpl.format(title="Gaz parfait", body=SHOT_FICHE, n=2, mix="2 single", avoid="(aucune)")},
-            {"role": "assistant", "content": ans}]
+    mode, out = v.get("mode", "line"), []
+    for ex in SHOTS[level]:
+        lines = ex["lines"]
+        q = {"type": ex["type"]}
+        if mode == "line":
+            q["quote"] = lines[0]
+        elif mode == "link":
+            q["quotes"] = lines
+        if v["fact"]:
+            q["fact"] = ex["fact"]
+        q.update({k: ex[k] for k in ("question", "answer", "answers", "wrong", "why") if k in ex})
+        if mode == "after":
+            q["quotes"] = lines
+        out.append(q)
+    shot_body = "## Gaz parfait\n" + "\n".join(f"- {x} (p.{p})." for x, p in ((_GP, 3), (_BOYLE, 3), (_REAL, 4)))
+    ask = user_tpl.format(course="Thermodynamique", concepts="gaz parfait, Boyle-Mariotte", title="Gaz parfait", body=shot_body,
+                          n=3, mix="1 single, 1 multiple, 1 input", level=LEVELS[level], avoid="(aucune)")
+    return [{"role": "user", "content": ask}, {"role": "assistant", "content": json.dumps({"questions": out}, ensure_ascii=False)}]
 
 
 MAX_POOL = 200
@@ -455,32 +545,38 @@ class Store:
             self.db.execute("CREATE INDEX IF NOT EXISTS q_topic ON q(topic, sha, ver)")
             self.db.commit()
 
-    def pool(self, topic):
+    def pool(self, topic, level=DEFAULT_LEVEL):
         with self.lock:
             rows = self.db.execute("SELECT json FROM q WHERE topic=? AND sha=? AND ver=? ORDER BY ts LIMIT ?",
-                                   (topic["id"], topic["sha"], PROMPT_VERSION, MAX_POOL)).fetchall()
+                                   (topic["id"], topic["sha"], f"{PROMPT_VERSION}:{level}", MAX_POOL)).fetchall()
         return [json.loads(r[0]) for r in rows]
 
-    def add(self, topic, qs):
+    def get(self, topic, qid):
+        with self.lock:
+            row = self.db.execute("SELECT json FROM q WHERE id=? AND topic=? AND sha=?", (qid, topic["id"], topic["sha"])).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def add(self, topic, qs, level=DEFAULT_LEVEL):
+        ver = f"{PROMPT_VERSION}:{level}"
         with self.lock:
             for q in qs:
                 self.db.execute("INSERT OR IGNORE INTO q VALUES (?,?,?,?,?,?)",
-                                (q["id"], topic["id"], topic["sha"], PROMPT_VERSION, json.dumps(q, ensure_ascii=False), time.time()))
+                                (q["id"], topic["id"], topic["sha"], ver, json.dumps(q, ensure_ascii=False), time.time()))
             self.db.execute("""DELETE FROM q WHERE topic=? AND sha=? AND ver=? AND id NOT IN
                                (SELECT id FROM q WHERE topic=? AND sha=? AND ver=? ORDER BY ts DESC LIMIT ?)""",
-                            (topic["id"], topic["sha"], PROMPT_VERSION, topic["id"], topic["sha"], PROMPT_VERSION, MAX_POOL))
+                            (topic["id"], topic["sha"], ver, topic["id"], topic["sha"], ver, MAX_POOL))
             self.db.commit()
 
     def counts(self):
         with self.lock:
-            return dict(self.db.execute("SELECT topic, COUNT(*) FROM q WHERE ver=? GROUP BY topic", (PROMPT_VERSION,)))
+            return dict(self.db.execute("SELECT topic, COUNT(*) FROM q WHERE ver LIKE ? GROUP BY topic", (PROMPT_VERSION + ":%",)))
 
     def purge_stale(self, topics):
         """Questions of topic files that changed or vanished are deleted, not kept around."""
         live = {(t["id"], t["sha"]) for t in topics.values()}
         with self.lock:
             for tid, sha, ver in self.db.execute("SELECT DISTINCT topic, sha, ver FROM q").fetchall():
-                if (tid, sha) not in live or ver != PROMPT_VERSION:
+                if (tid, sha) not in live or ver.split(":")[0] != PROMPT_VERSION or ":" not in ver:
                     self.db.execute("DELETE FROM q WHERE topic=? AND sha=? AND ver=?", (tid, sha, ver))
             self.db.commit()
 
@@ -530,10 +626,12 @@ class Generator:
         # Grammar-constrained decoding at every context size. QUIZ_FREEFORM=1 selects the free-form prompt (the one that can draw
         # figures), for a model strong enough to follow it: lfm3 is not (9 of 20 valid questions against 16 of 20).
         small = self.constrained = os.environ.get("QUIZ_FREEFORM") != "1"
-        self.max_out = 2000 if small else 4000
-        self.max_n = 4 if small else GEN_BATCH
-        self.chars = int(min(12000, max(2500, (self.ctx - 3000) * 2.8))) if small else 10 ** 9   # 12000 chars ~ 4k tokens: prefill stays ~15 s
-        self.slots = threading.Semaphore(int(os.environ.get("QUIZ_CONCURRENCY", "1")))   # one GPU
+        large = self.ctx >= 32768
+        self.max_out = 4000 if large or not small else 2000
+        self.max_n = GEN_BATCH if not small else 8 if large else 4
+        # With a large context the model gets the WHOLE fiche (they are under 10k tokens by construction).
+        self.chars = 10 ** 9 if self.ctx >= 32768 or not small else int(max(2500, (self.ctx - 3000) * 2.8))
+        self.slots = threading.Semaphore(int(os.environ.get("QUIZ_CONCURRENCY", "2")))   # the router runs lfm3 two at a time
         self.verdict_slot = threading.Semaphore(2)    # short call: never queued behind long question generation
 
     def call(self, messages, plain=False, schema=None, temp=None):
@@ -555,9 +653,36 @@ class Generator:
             print(f"AI router unreachable: {e}", file=sys.stderr, flush=True)
             raise Upstream(MSG_MODEL_DOWN)
 
+    def call_stream(self, messages, schema=None, temp=None):
+        """The same request as call(), yielding the reply text as the model writes it."""
+        req_body = {"model": self.model, "messages": messages, "max_tokens": self.max_out, "stream": True,
+                    "temperature": temp if temp is not None else (0.3 if self.constrained else 0.6),
+                    "response_format": {"type": "json_schema", "json_schema": {"name": "questions", "strict": True, "schema": schema}}
+                    if schema else {"type": "json_object"}}
+        req = urllib.request.Request(self.url + "/v1/chat/completions", json.dumps(req_body).encode(), {"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=GEN_TIMEOUT) as r:
+                for line in r:
+                    if not line.startswith(b"data: "):
+                        continue
+                    data = line[6:].strip()
+                    if data == b"[DONE]":
+                        return
+                    choices = json.loads(data).get("choices") or []
+                    piece = choices[0].get("delta", {}).get("content") if choices else None
+                    if piece:
+                        yield piece
+        except urllib.error.HTTPError as e:
+            print(f"AI router answered {e.code}: {e.read()[:200]!r}", file=sys.stderr, flush=True)
+            raise Upstream(MSG_MODEL_DOWN)
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+            print(f"AI router stream failed: {e}", file=sys.stderr, flush=True)
+            raise Upstream(MSG_MODEL_DOWN)
+
     @staticmethod
     def mix(n):
-        return {1: "1 single", 2: "1 single, 1 input", 3: "1 single, 1 multiple, 1 input"}.get(n, "2 single, 1 multiple, 1 input")
+        kinds = TYPES.get(n) or [("single", "single", "multiple", "input")[i % 4] for i in range(n)]
+        return ", ".join(f"{kinds.count(k)} {k}" for k in ("single", "multiple", "input") if k in kinds)
 
     def verdict(self, right, total, missed, topics):
         if not self.verdict_slot.acquire(timeout=5):
@@ -574,9 +699,15 @@ class Generator:
             raise Upstream(MSG_BAD_OUTPUT)
         return text[:900]
 
-    def questions(self, topic, n, avoid, variant=None):
+    def questions(self, topic, n, avoid, variant=None, level=DEFAULT_LEVEL):
+        return list(self.stream(topic, n, avoid, variant, level))  # tests and the A/B harness
+
+    def stream(self, topic, n, avoid, variant=None, level=DEFAULT_LEVEL, used=()):
+        """Valid questions, one at a time, each as soon as the model has closed its object."""
         v = VARIANTS[variant or DEFAULT_VARIANT]
-        if not self.slots.acquire(timeout=30):
+        if used and not variant:
+            v = VARIANTS["shots_fact"]      # topping up: start from a line no cached question has used, or it repeats itself
+        if not self.slots.acquire(timeout=GEN_TIMEOUT):
             raise Busy(MSG_BUSY)
         pages, schema, n = {}, None, min(n, self.max_n)
         try:
@@ -584,39 +715,67 @@ class Generator:
             small = self.constrained
             if small:
                 pages = candidates(body)
-                schema = schema_small(n, pages, v["fact"])
+                if used:
+                    unused = [(k, x) for k, x in pages.items() if k not in used]
+                    if len(unused) >= 3:
+                        random.shuffle(unused)
+                        pages = dict(unused)
+                if len(pages) >= 3:
+                    n = min(n, len(pages))          # never more questions than there is evidence for
+                schema = schema_small(n, pages, v["fact"], v.get("mode", "line"))
             tpl = v["user"] if small else USER
-            msg = [{"role": "system", "content": v["system"] if small else SYSTEM}] + (shot_messages(v, tpl, self.mix) if small else []) + [
-                   {"role": "user", "content": tpl.format(title=topic["title"], body=body, n=n, mix=self.mix(n),
-                                                          avoid="\n".join(f"- {a[:100]}" for a in avoid[-6:]) or "(aucune)")}]
-            raw = self.call(msg, schema=schema, temp=v["temp"] if small else None)
+            msg = [{"role": "system", "content": v["system"] if small else SYSTEM}] + (shot_messages(v, tpl, level) if small else []) + [
+                   {"role": "user", "content": tpl.format(title=topic["title"], body=body, n=n, mix=self.mix(n), level=LEVELS[level],
+                                                          course=topic.get("source", "").split("/")[0] or topic.get("course", ""),
+                                                          concepts=", ".join(topic.get("concepts") or []) or "—",
+                                                          avoid="\n".join(f"- {a[:160]}" for a in avoid[-(40 if self.ctx >= 32768 else 6):]) or "(aucune)")}]
+            good, rejected, seen_p = 0, [], set(norm(x) for x in avoid)
+            for q in json_items(self.call_stream(msg, schema=schema, temp=v["temp"] if small else None), "questions"):
+                try:
+                    q = expand(q, pages=pages)
+                    if isinstance(q, dict):
+                        snap_quote(q, topic["body"])
+                    out = validate(q, topic)
+                    if norm(out["prompt"]) in seen_p:
+                        raise ValueError("duplicate question")
+                    seen_p.add(norm(out["prompt"]))
+                except (ValueError, ET.ParseError, AttributeError, TypeError, KeyError) as e:
+                    rejected.append(str(e))
+                    continue
+                good += 1
+                yield out
+            print(f"gen {topic['id']}: {good} ok, {len(rejected)} rejected {rejected[:4]}", file=sys.stderr, flush=True)
         finally:
             self.slots.release()
-        i = raw.find("{")
-        try:
-            if i < 0:
-                raise ValueError("no JSON object")
-            items = json.JSONDecoder().raw_decode(raw[i:])[0]["questions"]
-            if not isinstance(items, list):
-                raise ValueError("questions is not a list")
-        except (ValueError, KeyError, TypeError, RecursionError) as e:
-            print(f"model output unusable: {e}", file=sys.stderr, flush=True)
-            raise Upstream(MSG_BAD_OUTPUT)
-        good, rejected, seen_p = [], [], set(norm(a) for a in avoid)
-        for q in items:
+
+
+def json_items(pieces, key: str):
+    """The elements of the array at `key` in a JSON object that is still being written: each one is complete as soon as its
+    closing brace has arrived, whatever the outer array is. Raises Upstream if no element ever appears."""
+    buf, pos, dec, found = "", None, json.JSONDecoder(), 0
+    for piece in pieces:
+        buf += piece
+        if pos is None:
+            m = re.search(r'"%s"\s*:\s*\[' % key, buf)
+            if not m:
+                continue
+            pos = m.end()
+        elif "}" not in piece:
+            continue
+        while True:
+            while pos < len(buf) and buf[pos] in " \t\r\n,":
+                pos += 1
+            if pos >= len(buf) or buf[pos] != "{":
+                break
             try:
-                q = expand(q, pages=pages)
-                if isinstance(q, dict):
-                    snap_quote(q, topic["body"])
-                v = validate(q, topic)
-                if norm(v["prompt"]) in seen_p:
-                    raise ValueError("duplicate question")
-                seen_p.add(norm(v["prompt"]))
-                good.append(v)
-            except (ValueError, ET.ParseError, AttributeError, TypeError, KeyError) as e:
-                rejected.append(str(e))
-        print(f"gen {topic['id']}: {len(good)} ok, {len(rejected)} rejected {rejected[:4]}", file=sys.stderr, flush=True)
-        return good
+                item, pos = dec.raw_decode(buf, pos)
+            except (ValueError, RecursionError):
+                break                       # not closed yet
+            found += 1
+            yield item
+    if not found:
+        print(f"model output unusable: {buf[:200]!r}", file=sys.stderr, flush=True)
+        raise Upstream(MSG_BAD_OUTPUT)
 
 
 VERDICT_SYSTEM = ("Tu es un tuteur bienveillant qui aide un étudiant français à réviser. Tu écris en français, au tutoiement, "
@@ -722,16 +881,81 @@ class RateLimit:
             return ok
 
 
+class Job:
+    """One running generation that any number of requests can follow."""
+    def __init__(self):
+        self.items, self.done, self.error, self.cond = [], False, None, threading.Condition()
+
+    def push(self, q):
+        with self.cond:
+            self.items.append(q)
+            self.cond.notify_all()
+
+    def finish(self):
+        with self.cond:
+            self.done = True
+            self.cond.notify_all()
+
+    def follow(self):
+        i = 0
+        while True:
+            with self.cond:
+                if not self.cond.wait_for(lambda: self.done or i < len(self.items), timeout=GEN_TIMEOUT + 30):
+                    raise Busy(MSG_BUSY)
+                if i >= len(self.items):
+                    return
+                q = self.items[i]
+            i += 1
+            yield q
+
+
 class App:
     def __init__(self, topics: Topics, store: Store, gen: Generator, static: Path | None, limit: RateLimit | None = None,
                  embedder: "Embedder | None" = None):
         self.topics, self.store, self.gen, self.static, self.embedder = topics, store, gen, static, embedder
         self.limit = limit or RateLimit()
-        self.topic_locks, self.mu, self.refilling = {}, threading.Lock(), set()
+        self.jobs, self.mu = {}, threading.Lock()
+        self.background = threading.Semaphore(1)     # at most one refill nobody waits for: a reader always finds a slot
 
-    def lock_for(self, tid):
+    def job(self, t, level, n, waiting=True):
+        """The generation running for this topic and level, started if none is."""
+        key = f'{t["id"]}:{level}'
         with self.mu:
-            return self.topic_locks.setdefault(tid, threading.Lock())
+            job = self.jobs.get(key)
+            if job is None:
+                if not waiting and not self.background.acquire(blocking=False):
+                    return None                     # another refill is running: this one can wait for a later request
+                job = self.jobs[key] = Job()
+                threading.Thread(target=self.generate, args=(key, job, t, level, n, waiting), daemon=True).start()
+        return job
+
+    def generate(self, key, job, t, level, n, waiting):
+        """Runs apart from any request: every valid question is cached the moment it exists, even if the reader has left."""
+        try:
+            for _ in range(2 if waiting else 1):      # a reader gets a second round when the first left the series short
+                pool = self.store.pool(t, level)
+                known = {q["id"] for q in pool}
+                used = {x["quote"] for q in pool for x in [q["evidence"], *q["evidence"].get("more", [])]}
+                for q in self.gen.stream(t, max(n, GEN_BATCH), [q["prompt"] for q in pool], level=level, used=used):
+                    if q["id"] not in known:
+                        known.add(q["id"])
+                        self.store.add(t, [q], level)
+                        job.push(q)
+                if len(job.items) >= n:
+                    break
+        except (Upstream, Busy) as e:
+            job.error = e
+            print(f"generation {key} failed: {e}", file=sys.stderr, flush=True)
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            job.error = Upstream(MSG_BAD_OUTPUT)
+        finally:
+            with self.mu:
+                self.jobs.pop(key, None)
+            if not waiting:
+                self.background.release()
+            job.finish()
 
     def tree(self):
         counts = self.store.counts()
@@ -748,7 +972,7 @@ class App:
         t = self.topics.all().get(str(topic_id))
         if not t:
             raise NotFound(MSG_UNKNOWN_TOPIC)
-        q = next((q for q in self.store.pool(t) if q["id"] == qid), None)
+        q = self.store.get(t, qid)
         if not q:
             raise NotFound(MSG_UNKNOWN_QUESTION)
         return t, q
@@ -803,51 +1027,29 @@ class App:
         if not t:
             raise NotFound(MSG_UNKNOWN_TOPIC)
         n = max(1, min(int(req.get("n", 5)), MAX_N))
+        level = req.get("difficulty") or DEFAULT_LEVEL
+        if level not in LEVELS:
+            raise ValueError("difficulty")
         seen = {x for x in (req.get("seen") or [])[:2000] if isinstance(x, str)}
-        pool = self.store.pool(t)
-        fresh = [q for q in pool if q["id"] not in seen]
-        if not fresh:                       # nothing to serve: the caller waits for one generation
-            lock = self.lock_for(t["id"])
-            if not lock.acquire(timeout=GEN_TIMEOUT + 30):
-                raise Busy(MSG_BUSY)
-            try:
-                pool = self.store.pool(t)
-                fresh = [q for q in pool if q["id"] not in seen]
-                if not fresh:
-                    self.top_up(t)
-                    pool = self.store.pool(t)
-                    fresh = [q for q in pool if q["id"] not in seen]
-            finally:
-                lock.release()
-            if not fresh:
-                raise Upstream(MSG_NO_QUESTION)
-        elif len(fresh) < 2 * n:            # cached questions go out at once; refill in the background
-            with self.mu:
-                start = t["id"] not in self.refilling
-                self.refilling.add(t["id"])
-            if start:
-                threading.Thread(target=self.refill, args=(t,), daemon=True).start()
-        return {"questions": fresh[:n], "pool": len(pool)}
+        fresh = [q for q in self.store.pool(t, level) if q["id"] not in seen]
+        job = self.job(t, level, n, waiting=len(fresh) < n) if len(fresh) < 2 * n else None      # enough in cache: no generation
+        return self.lines(t, level, n, fresh[:n], seen, job)
 
-    def top_up(self, t):
-        pool = self.store.pool(t)
-        new = self.gen.questions(t, GEN_BATCH, [q["prompt"] for q in pool])
-        known = {q["id"] for q in pool}
-        self.store.add(t, [q for q in new if q["id"] not in known])
-
-    def refill(self, t):
-        lock = self.lock_for(t["id"])
-        try:
-            if lock.acquire(blocking=False):    # else a generation for this topic is already running
-                try:
-                    self.top_up(t)
-                except (Upstream, Busy) as e:
-                    print(f"refill {t['id']} failed: {e}", file=sys.stderr, flush=True)   # nobody is waiting on it
-                finally:
-                    lock.release()
-        finally:
-            with self.mu:
-                self.refilling.discard(t["id"])
+    def lines(self, t, level, n, cached, seen, job):
+        """What goes to the browser, one object per line: cached questions at once, then new ones as they are written."""
+        sent = {q["id"] for q in cached}
+        for q in cached:
+            yield {"question": q}
+        if job and len(sent) < n:
+            for q in job.follow():
+                if q["id"] not in seen and q["id"] not in sent:
+                    sent.add(q["id"])
+                    yield {"question": q}
+                    if len(sent) >= n:
+                        break
+        if not sent:
+            raise job.error if job and job.error else Upstream(MSG_NO_QUESTION)
+        yield {"done": True, "pool": len(self.store.pool(t, level))}
 
 
 MSG_UNKNOWN_TOPIC = "Sujet inconnu."
@@ -887,9 +1089,31 @@ def make_handler(app: App, trust_proxy: bool = False):
             self.end_headers()
             self.wfile.write(data)
 
+        def stream(self, first, rest):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")           # a proxy in front must not hold the lines back
+            self.end_headers()                                    # no length: the closed connection ends the body
+            try:
+                line = first
+                while line is not None:
+                    self.wfile.write(json.dumps(line, ensure_ascii=False).encode() + b"\n")
+                    self.wfile.flush()
+                    try:
+                        line = next(rest, None)
+                    except (Upstream, Busy, NotFound) as e:        # headers are gone: the error is the last line
+                        line, rest = {"error": str(e)}, iter(())
+            except OSError:
+                pass                                              # the reader left; the generation goes on into the cache
+
         def api(self, fn):
             try:
-                self.send(200, fn())
+                out = fn()
+                if hasattr(out, "__next__"):
+                    return self.stream(next(out), out)            # an error before the first line keeps its HTTP status
+                self.send(200, out)
             except NotFound as e:
                 self.send(404, {"error": str(e)})
             except Busy as e:

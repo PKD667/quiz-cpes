@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import * as api from "./api"
-import { amend, due, record, seenIds, setLast } from "./store"
+import { amend, due, getPrefs, record, seenIds, setLast } from "./store"
 import { Figure, Rich } from "./rich"
 import type { Question } from "./types"
 
@@ -51,6 +51,9 @@ export function Session({ mode, onExit, onFiche }: Props) {
   const [verdict, setVerdict] = useState<null | Verdict>(null)
   const [log, setLog] = useState<Answered[]>([])
   const [loading, setLoading] = useState(true)
+  const [more, setMore] = useState(false) // further questions are still being written
+  const [planned, setPlanned] = useState(0)
+  const stream = useRef<AbortController | null>(null)
   const [wait, setWait] = useState(0)
   const [error, setError] = useState("")
   const [batchEnd, setBatchEnd] = useState(false)
@@ -62,27 +65,40 @@ export function Session({ mode, onExit, onFiche }: Props) {
   const topicOf = useRef<Record<string, string>>({})
 
   const load = useCallback(async () => {
-    setLoading(true); setError(""); setBatchEnd(false); setWait(0)
+    stream.current?.abort()
+    const ctl = (stream.current = new AbortController())
+    setLoading(true); setError(""); setBatchEnd(false); setWait(0); setMore(false)
+    setQueue([]); setI(0); setPicked([]); setText(""); setVerdict(null); setLog([])
+    let got = 0
     try {
-      let qs: Question[]
       if (topic) {
-        qs = await api.questions(topic, seenIds(topic), 5)
-        qs.forEach((q) => (topicOf.current[q.id] = topic))
+        const { n, level } = getPrefs()
+        setPlanned(n); setMore(true)
+        await api.questions({ topic, seen: seenIds(topic), n, difficulty: level }, (q) => {
+          if (ctl.signal.aborted) return
+          got += 1
+          topicOf.current[q.id] = topic
+          setQueue((old) => [...old, q])
+          setLoading(false) // the first one is enough to start
+        }, ctl.signal)
       } else {
         const cs = due().slice(0, 15)
         cs.forEach((c) => (topicOf.current[c.q.id] = c.topic))
-        qs = cs.map((c) => c.q)
-        if (!qs.length) throw new Error("Rien à réviser pour le moment : reviens demain, ou entraîne-toi sur un sujet.")
+        if (!cs.length) throw new Error("Rien à réviser pour le moment : reviens demain, ou entraîne-toi sur un sujet.")
+        setQueue(cs.map((c) => c.q))
       }
-      setQueue(qs); setI(0); setPicked([]); setText(""); setVerdict(null); setLog([])
     } catch (e) {
-      setError((e as Error).message)
+      // with questions already on screen a late failure only ends the series earlier
+      if (!ctl.signal.aborted && !got) setError((e as Error).message)
+      else console.warn("the series stopped early", e)
     } finally {
-      setLoading(false)
+      if (!ctl.signal.aborted) { setLoading(false); setMore(false) }
     }
   }, [topic])
 
-  useEffect(() => { void load() }, [load])
+  useEffect(() => { void load(); return () => stream.current?.abort() }, [load])
+  // the student answered everything that had arrived, and nothing else is coming: show the score
+  useEffect(() => { if (!more && !loading && queue.length > 0 && i >= queue.length) setBatchEnd(true) }, [more, loading, queue.length, i])
   useEffect(() => { if (mode !== "review") setLast(mode.topic, mode.title) }, [mode])
   useEffect(() => {
     if (!loading) return
@@ -133,9 +149,9 @@ export function Session({ mode, onExit, onFiche }: Props) {
   }
 
   const next = useCallback(() => {
-    if (i + 1 < queue.length) { setI(i + 1); setPicked([]); setText(""); setVerdict(null) }
+    if (i + 1 < queue.length || more) { setI(i + 1); setPicked([]); setText(""); setVerdict(null) }
     else setBatchEnd(true)
-  }, [i, queue.length])
+  }, [i, queue.length, more])
 
   const toggle = useCallback((k: number) => {
     if (verdict !== null || !q) return
@@ -167,6 +183,7 @@ export function Session({ mode, onExit, onFiche }: Props) {
 
   const title = mode === "review" ? "Révision du jour" : mode.title
   const right = log.filter((a) => a.ok).length
+  const total = more ? Math.max(planned, queue.length) : queue.length
 
   return (
     <section className="session">
@@ -179,7 +196,7 @@ export function Session({ mode, onExit, onFiche }: Props) {
         <div className="loading" role="status">
           <div className="spinner" />
           <p>{topic ? WAITING[Math.min(wait, WAITING.length - 1)] : "Chargement…"}</p>
-          {topic && <small>La première série prend environ une à deux minutes ; les suivantes sont presque instantanées.</small>}
+          {topic && <small>La première question arrive en quelques dizaines de secondes, les autres suivent pendant que tu réponds.</small>}
         </div>
       )}
 
@@ -212,19 +229,23 @@ export function Session({ mode, onExit, onFiche }: Props) {
             </div>
           )}
           <div className="row">
-            {topic && <button className="primary" onClick={() => void load()}>5 nouvelles questions</button>}
+            {topic && <button className="primary" onClick={() => void load()}>{getPrefs().n} nouvelles questions</button>}
             {topic && <button onClick={() => onFiche(topic)}>Relire la fiche</button>}
             <button className="ghost" onClick={onExit}>Retour aux sujets</button>
           </div>
         </div>
       )}
 
+      {!loading && !error && !batchEnd && !q && more && (
+        <div className="loading" role="status"><div className="spinner" /><p>La question suivante arrive…</p></div>
+      )}
+
       {!loading && !error && !batchEnd && q && (
         <article className="card">
-          <div className="progress" role="progressbar" aria-valuemin={1} aria-valuemax={queue.length} aria-valuenow={i + 1}
-            aria-label={`Question ${i + 1} sur ${queue.length}`}>
-            <div className="bar"><span style={{ width: `${((i + (verdict ? 1 : 0)) / queue.length) * 100}%` }} /></div>
-            <span className="count">Question {i + 1} sur {queue.length}{log.length > 0 && <> · {right} bonne{right > 1 ? "s" : ""} réponse{right > 1 ? "s" : ""}</>}</span>
+          <div className="progress" role="progressbar" aria-valuemin={1} aria-valuemax={total} aria-valuenow={i + 1}
+            aria-label={`Question ${i + 1} sur ${total}`}>
+            <div className="bar"><span style={{ width: `${((i + (verdict ? 1 : 0)) / total) * 100}%` }} /></div>
+            <span className="count">Question {i + 1} sur {total}{log.length > 0 && <> · {right} bonne{right > 1 ? "s" : ""} réponse{right > 1 ? "s" : ""}</>}</span>
           </div>
           {q.type !== "single" && <p className="hint">{multi ? "Plusieurs réponses sont possibles." : "Réponse courte : quelques mots suffisent."}</p>}
           <h3 className="prompt" id="prompt" tabIndex={-1} ref={promptRef}><Rich text={q.prompt} /></h3>
@@ -274,7 +295,7 @@ export function Session({ mode, onExit, onFiche }: Props) {
                 </footer>
               </blockquote>
               <div className="row">
-                <button className="primary" onClick={next}>{i + 1 < queue.length ? "Question suivante" : "Voir mon score"}</button>
+                <button className="primary" onClick={next}>{i + 1 < queue.length || more ? "Question suivante" : "Voir mon score"}</button>
                 {q.type === "input" && !verdict.ok && <button onClick={overrideRight}>J'avais juste</button>}
               </div>
             </div>

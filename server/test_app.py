@@ -50,6 +50,7 @@ def fake_embedding(text, dim=96):
 class Fake(BaseHTTPRequestHandler):
     reply = None; calls = 0; embeds = 0; embed_fails = False; last_body = None
     gate = threading.Event()        # clear it to hold model replies back
+    hold, release = threading.Event(), threading.Event()   # hold: stop a stream after its first object
 
     def log_message(self, *a): pass
 
@@ -68,6 +69,15 @@ class Fake(BaseHTTPRequestHandler):
         Fake.gate.wait(20)
         if Fake.reply is None:
             self.send_response(500); self.end_headers(); return
+        if Fake.last_body.get("stream"):
+            self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+            text, cut = Fake.reply, Fake.reply.find("},") + 2 if Fake.hold.is_set() else 0
+            for k in range(0, len(text), 7):
+                if cut and k >= cut:
+                    Fake.release.wait(20); cut = 0          # the first object is out, the rest is still "being written"
+                delta = {"choices": [{"delta": {"content": text[k:k + 7]}}]}
+                self.wfile.write(b"data: " + json.dumps(delta).encode() + b"\n\n"); self.wfile.flush()
+            self.wfile.write(b"data: [DONE]\n\n"); return
         body = json.dumps({"choices": [{"message": {"content": Fake.reply}}]}).encode()
         self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers()
         self.wfile.write(body)
@@ -98,7 +108,13 @@ class Base(unittest.TestCase):
         r = urllib.request.Request(self.base + path, json.dumps(obj).encode(), {"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(r) as x:
-                return x.status, json.load(x)
+                if "ndjson" not in x.headers.get("Content-Type", ""):
+                    return x.status, json.load(x)
+                lines = [json.loads(l) for l in x]
+                out = {"questions": [l["question"] for l in lines if "question" in l]}
+                for l in lines:
+                    out.update({k: v for k, v in l.items() if k in ("done", "pool", "error")})
+                return x.status, out
         except urllib.error.HTTPError as e:
             return e.code, json.load(e)
 
@@ -291,7 +307,7 @@ class Api(Base):
         for _ in range(6):
             self.post("/quiz/questions", {"topic": "abc123def456-01", "n": 5})      # each would start a refill
         Fake.gate.set(); time.sleep(1.0)
-        self.assertLessEqual(Fake.calls, 2, f"expected 1 fill + at most 1 refill, saw {Fake.calls}")
+        self.assertLessEqual(Fake.calls, 4, f"expected 1 fill + at most 1 refill, of up to 2 rounds each, saw {Fake.calls}")
 
     def test_bad_requests(self):
         self.assertEqual(self.post("/quiz/questions", {"topic": "nope"})[0], 404)
@@ -323,10 +339,10 @@ class Window(unittest.TestCase):
         g = A.Generator("http://x", "m", ctx=4096)
         self.assertEqual((g.max_n, g.max_out), (4, 2000)); self.assertLess(g.chars, 5000)
         mid = A.Generator("http://x", "m", ctx=16384)
-        self.assertEqual(mid.chars, 12000, "a 16k window is capped so prefill stays short"); self.assertEqual(mid.max_n, 4)
+        self.assertGreater(mid.chars, 12000); self.assertEqual(mid.max_n, 4)
         full = A.Generator("http://x", "m", ctx=128000)
         self.assertTrue(full.constrained, "a large context keeps constrained decoding")
-        self.assertEqual((full.max_n, full.chars), (4, 12000))
+        self.assertEqual(full.max_n, 8); self.assertGreater(full.chars, 10 ** 6, "the whole fiche")
         with mock.patch.dict(os.environ, {"QUIZ_FREEFORM": "1"}):
             free = A.Generator("http://x", "m", ctx=128000)
         self.assertEqual(free.max_n, A.GEN_BATCH); self.assertGreater(free.chars, 10 ** 6)
@@ -411,6 +427,99 @@ class ConstrainedDecoding(unittest.TestCase):
                  evidence={"quote": "Un cratère de plus de 100 km provoque des extinctions majeures", "page": 43})
         with self.assertRaises(ValueError):
             A.validate(q, t)
+
+
+class Arguments(unittest.TestCase):
+    TOPIC = {"id": "x", "title": "Cratères", "course": "geo", "source": "S1 - Géo/a.pdf", "concepts": ["cratère"], "sha": "x",
+             "body": "## Faits\n- Un cratère de plus de 100 km provoque des extinctions majeures (p.43).\n- La relation vient de Raup, publiée en 1992 (p.43).\n- Les impacts de météorites sont une cause possible de crise (p.46)."}
+
+    def fake(self, variant):
+        g, calls = A.Generator("http://x", "m", ctx=128000), []
+
+        def call(messages, plain=False, schema=None, temp=None):
+            calls.append((list(messages), schema))
+            return json.dumps({"questions": []})
+        g.call = call
+
+        def call_stream(messages, schema=None, temp=None):
+            calls.append((list(messages), schema))
+            yield '{"questions": [{}]}'
+        g.call_stream = call_stream
+        g.questions(self.TOPIC, 8, ["Déjà posée ?"], variant=variant, level="difficile")
+        return calls
+
+    def test_prompt_carries_the_whole_fiche_and_the_arguments(self):
+        (messages, schema), = self.fake("cite_after")
+        ask = messages[-1]["content"]
+        for part in (self.TOPIC["body"], "S1 - Géo", "cratère", A.LEVELS["difficile"], "écris 3 questions", "Déjà posée ?"):
+            self.assertIn(part, ask)                      # 3 quotable lines: never more questions than evidence
+
+    def test_every_level_has_an_example_of_each_type(self):
+        for level in A.LEVELS:
+            self.assertEqual(sorted(x["type"] for x in A.SHOTS[level]), ["input", "multiple", "single"])
+
+
+class Streaming(Base):
+    def test_the_first_question_arrives_while_the_model_is_still_writing(self):
+        Fake.reply = json.dumps({"questions": [good(prompt=f"Question numéro {i} sur les cratères ?") for i in range(3)]})
+        with self.store.lock:
+            self.store.db.execute("DELETE FROM q"); self.store.db.commit()
+        Fake.gate.set(); Fake.release.clear(); Fake.hold.set()
+        try:
+            r = urllib.request.Request(self.base + "/quiz/questions", json.dumps({"topic": "abc123def456-01", "n": 3}).encode(),
+                                       {"Content-Type": "application/json"})
+            with urllib.request.urlopen(r, timeout=10) as x:
+                first = json.loads(x.readline())
+                self.assertIn("question", first, "readable although the model has not finished")
+                Fake.release.set()
+                rest = [json.loads(l) for l in x]
+            self.assertEqual(sum("question" in l for l in rest), 2); self.assertTrue(rest[-1]["done"])
+        finally:
+            Fake.hold.clear(); Fake.release.set()
+
+    def test_a_short_first_round_is_followed_by_a_second(self):
+        with self.store.lock:
+            self.store.db.execute("DELETE FROM q"); self.store.db.commit()
+        Fake.gate.set(); Fake.calls = 0
+        Fake.reply = json.dumps({"questions": [good(prompt="Une seule question sur les grands cratères ?")]})
+        code, r = self.post("/quiz/questions", {"topic": "abc123def456-01", "n": 3})
+        self.assertEqual((code, len(r["questions"]), Fake.calls), (200, 1, 2), "two rounds, never a third")
+
+    def test_top_up_starts_from_unused_lines(self):
+        g, seen = A.Generator("http://x", "m", ctx=128000), []
+
+        def call_stream(messages, schema=None, temp=None):
+            seen.append(schema["properties"]["questions"]["prefixItems"][0]["properties"]["quote"]["enum"])
+            yield '{"questions": [{}]}'
+        g.call_stream = call_stream
+        body = "\n".join(f"- La phrase numéro {i} parle des cratères et des extinctions (p.{i})." for i in range(1, 9))
+        topic = {"id": "x", "title": "T", "course": "c", "sha": "x", "body": body}
+        used = {"La phrase numéro 1 parle des cratères et des extinctions"}
+        list(g.stream(topic, 1, ["déjà"], used=used))
+        self.assertEqual(len(seen[0]), 7); self.assertFalse(used & set(seen[0]))
+
+    def test_a_refill_never_blocks_a_reader(self):
+        with mock.patch.object(A.App, "generate", lambda *a: None):
+            app = A.App(None, None, None, None)
+            t = lambda i: {"id": i}
+            self.assertIsNotNone(app.job(t("a"), "moyen", 5, waiting=False))
+            self.assertIsNone(app.job(t("b"), "moyen", 5, waiting=False), "one background refill at a time")
+            self.assertIsNotNone(app.job(t("c"), "moyen", 5), "a reader always gets a job")
+
+    def test_slides_and_broken_maths_are_rejected(self):
+        t = {"sha": "x", "body": "Un cratère de plus de 100 km provoque des extinctions majeures (p.43)."}
+        base = dict(type="single", correct=[0], explanation="Parce que.", options=["a b", "c d", "e f"],
+                    evidence={"quote": "Un cratère de plus de 100 km provoque des extinctions majeures", "page": 43})
+        for bad in [dict(prompt="Quels processus sont présentés sur les diapositives ?"),
+                    dict(prompt="Quel diamètre provoque des extinctions majeures ?", options=["$100 km", "c d", "e f"])]:
+            with self.subTest(bad), self.assertRaises(ValueError):
+                A.validate({**base, **bad}, t)
+
+    def test_items_are_read_as_soon_as_their_object_closes(self):
+        text = '{"questions": [{"a": "}{"}, {"b": [1, {"c": 2}]}, {"d": 3}]}'
+        self.assertEqual(list(A.json_items(iter(text), "questions")), [{"a": "}{"}, {"b": [1, {"c": 2}]}, {"d": 3}])
+        with self.assertRaises(A.Upstream):
+            list(A.json_items(iter('{"nope": 1}'), "questions"))
 
 
 class RateLimited(unittest.TestCase):

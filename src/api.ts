@@ -14,12 +14,38 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const topics = () => call<{ courses: Course[] }>("/quiz/topics").then((d) => d.courses)
 export const fiche = (id: string) => call<Fiche>(`/quiz/topics/${encodeURIComponent(id)}`)
-export const questions = (topic: string, seen: string[], n = 5) =>
-  call<{ questions: Question[]; pool: number }>("/quiz/questions", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ topic, n, seen }),
-  }).then((d) => d.questions)
+// One question per line (NDJSON), handed over as soon as the server has it.
+export async function questions(
+  req: { topic: string; seen: string[]; n: number; difficulty: string },
+  onQuestion: (q: Question) => void,
+  signal?: AbortSignal,
+) {
+  let r: Response
+  try {
+    r = await fetch("/quiz/questions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(req), signal })
+  } catch (e) {
+    if (signal?.aborted) return
+    console.warn("questions request failed", e)
+    throw new Error("Serveur injoignable.")
+  }
+  if (!r.ok || !r.body) {
+    const data = (await r.json().catch(() => ({}))) as { error?: string }
+    throw new Error(data.error ?? `Erreur ${r.status}`)
+  }
+  const reader = r.body.pipeThrough(new TextDecoderStream()).getReader()
+  let buf = ""
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    const lines = (buf + value).split("\n")
+    buf = lines.pop() ?? ""
+    for (const line of lines) {
+      const msg = JSON.parse(line) as { question?: Question; error?: string }
+      if (msg.error) throw new Error(msg.error)
+      if (msg.question) onQuestion(msg.question)
+    }
+  }
+}
 
 const post = <T,>(path: string, body: unknown) =>
   call<T>(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
