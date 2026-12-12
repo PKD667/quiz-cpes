@@ -123,3 +123,12 @@ a stronger model declared on the router would improve question quality further.
 1. **Who may read the fiches.** `GET /quiz/topics/{id}` returns condensed ENS course material to anyone who can reach the site
    (127.0.0.1:8787 today; nothing is exposed). Keep it behind the PAM gate / LAN before putting a vhost in front of it.
 2. **A vhost / DNS name** is not wired (and the `servers` repo is deliberately untouched).
+
+## Prompt A/B testing (`server/ab.py`)
+`python3 server/ab.py out.json [variants] [n_topics]` runs named prompt variants (`VARIANTS` in `app.py`) on the same topics, seeds and
+windows; questions are then scored blind by Haiku judges (clarity, correctness, distractors, depth, 1–5) — shuffled, variant hidden.
+Results on lfm3 (4k context, 12 topics × 4 questions per variant, mean of the four scores): base 2.45, rules (long quality criteria
+in the system prompt) 2.34, few-shot dialog 2.58–2.69, few-shot + a `fact` field written before the question 2.57–2.60, forced
+question stems (grammar `pattern`) 2.45–2.47 (hurts clarity), hotter sampling 2.44. Valid questions out of 48: 41 / 37 / 33 / 41 / 43.
+Default: `shots_fact` (best yield of well-rated questions). Prompt wording moves the mean by about 0.1–0.2 and depth stays near 1.7:
+the ceiling is the 4B model with a 4k context, not the wording. Also added: reject questions that reuse 8 consecutive words of the quote.

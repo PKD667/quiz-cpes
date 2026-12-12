@@ -26,7 +26,7 @@ import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-PROMPT_VERSION = "2"
+PROMPT_VERSION = "3"
 MAX_N = 10
 GEN_BATCH = 6
 SVG_MAX = 8000
@@ -163,6 +163,13 @@ FOREIGN_RE = re.compile("[\u0400-\u04ff\u0590-\u06ff\u0e00-\u0e7f\u3000-\u9fff\u
 PLACEHOLDER_RE = re.compile(r"^\s*(réponse|réponses|fausse|bonne|erreur|option|proposition)\s*\d*\s*$|<[^>]{0,40}>", re.I)
 
 
+def run_copied(prompt: str, quote: str, k: int = 8) -> bool:
+    """True when the question reuses k consecutive words of the quote: it asks to recognise the sentence, not to understand it."""
+    p, qw = norm(prompt).split(), norm(quote).split()
+    grams = {tuple(qw[i:i + k]) for i in range(len(qw) - k + 1)}
+    return any(tuple(p[i:i + k]) in grams for i in range(len(p) - k + 1))
+
+
 def validate(q: dict, topic: dict):
     """Return a clean question or raise ValueError naming the first problem."""
     t = q.get("type")
@@ -174,6 +181,8 @@ def validate(q: dict, topic: dict):
         raise ValueError("prompt/explanation missing")
     if FOREIGN_RE.search(prompt + expl + json.dumps(q.get("options") or q.get("accept") or [], ensure_ascii=False)):
         raise ValueError("text in another script")
+    if run_copied(prompt, str(q.get("evidence", {}).get("quote", ""))):
+        raise ValueError("question copies the quote")
     if REF_RE.search(unicodedata.normalize("NFC", prompt).replace("\u00a0", " ")):
         raise ValueError("question depends on seeing the fiche")
     ev = q.get("evidence") or {}
@@ -306,7 +315,7 @@ def candidates(text: str, cap: int = 60):
 TYPES = {1: ["single"], 2: ["single", "input"], 3: ["single", "multiple", "input"]}
 
 
-def schema_small(n: int, quotes):
+def schema_small(n: int, quotes, fact: bool = False):
     """JSON schema for llama.cpp's grammar-constrained decoding. Question i has a FIXED type and may only quote from its own
     slice of the fiche's real lines, so a batch cannot repeat itself; counts of right and wrong answers are exact."""
     quotes = list(quotes)
@@ -323,8 +332,10 @@ def schema_small(n: int, quotes):
                       "multiple": ({"answers": {"type": "array", "minItems": 2, "maxItems": 2, "items": s_(1, 120)}, "wrong": wrong(2)},
                                    ["answers", "wrong"]),
                       "input": ({"answer": s_(1, 80)}, ["answer"])}[kind]
-        return {"type": "object", "additionalProperties": False, "required": ["type", "quote", "question", *req, "why"],
-                "properties": {"type": {"const": kind}, "quote": quote, "question": s_(15, 240), **extra, "why": s_(10, 300)}}
+        pre = {"fact": s_(15, 200)} if fact else {}
+        return {"type": "object", "additionalProperties": False, "required": ["type", "quote", *pre, "question", *req, "why"],
+                "properties": {"type": {"const": kind}, "quote": quote, **pre, "question": s_(15, 240),
+                               **extra, "why": s_(10, 300)}}
     return {"type": "object", "additionalProperties": False, "required": ["questions"], "properties": {"questions": {
         "type": "array", "minItems": n, "maxItems": n, "prefixItems": [obj(i, k) for i, k in enumerate(kinds)]}}}
 
@@ -364,6 +375,70 @@ def expand(item: dict, rnd=random, pages=None) -> dict:
     q["options"] = [o for o, _ in opts]
     q["correct"] = [i for i, (_, ok) in enumerate(opts) if ok]
     return q
+
+
+# ---- prompt variants (A/B tested with server/ab.py; the default is chosen by QUIZ_PROMPT)
+RULES = """Tu écris des questions d'entraînement pour un étudiant en classe préparatoire scientifique (CPES, ENS), à partir d'UNE \
+fiche de cours. Tu réponds uniquement par un objet JSON. Tu n'utilises que le contenu de la fiche.
+
+Une bonne question :
+- teste la COMPRÉHENSION (pourquoi, conséquence, comparaison, application à un cas ou un calcul simple), pas le simple par cœur d'une phrase ;
+- se comprend seule, sans la fiche : elle nomme la notion, l'objet ou le cas dont elle parle ;
+- a UNE réponse indiscutable, qui se déduit de la phrase citée ;
+- a des fausses réponses qui sont de vraies erreurs d'étudiant (confusion avec une notion voisine, inversion, ordre de grandeur faux), \
+de même forme et de même longueur que la bonne réponse. Jamais « toutes les réponses », « aucune », ni de proposition absurde.
+À éviter : « Quel est le fait à retenir ? », « Que dit la fiche ? », une question dont l'énoncé contient la réponse, deux questions sur le même fait."""
+
+SHOT_FICHE = """## Gaz parfait
+- Un gaz parfait obéit à la loi $PV = nRT$ (p.3).
+- À température constante, le produit $PV$ est constant : c'est la loi de Boyle-Mariotte (p.3).
+- Un gaz réel s'écarte du modèle à haute pression, car les interactions entre molécules ne sont plus négligeables (p.4)."""
+SHOT_ANSWER = json.dumps({"questions": [
+    {"type": "single", "quote": "À température constante, le produit $PV$ est constant : c'est la loi de Boyle-Mariotte",
+     "question": "On divise par deux le volume d'un gaz parfait à température constante. Que devient sa pression ?",
+     "answer": "Elle double", "wrong": ["Elle est divisée par deux", "Elle reste constante", "Elle est multipliée par quatre"],
+     "why": "À $T$ constante $PV$ est constant : si $V$ est divisé par 2, $P$ est multipliée par 2."},
+    {"type": "single", "quote": "Un gaz réel s'écarte du modèle à haute pression, car les interactions entre molécules ne sont plus négligeables",
+     "question": "Pourquoi le modèle du gaz parfait devient-il inadapté à haute pression ?",
+     "answer": "Les interactions entre molécules ne sont plus négligeables",
+     "wrong": ["Les molécules cessent de bouger", "La température n'est plus définie", "Le volume du gaz devient nul"],
+     "why": "Le modèle suppose des molécules sans interaction ; à haute pression elles sont proches et interagissent."}]}, ensure_ascii=False)
+SHOT_FACT = {"À température constante, le produit $PV$ est constant : c'est la loi de Boyle-Mariotte": "Boyle-Mariotte : à T constante, P et V varient en sens inverse.",
+             "Un gaz réel s'écarte du modèle à haute pression, car les interactions entre molécules ne sont plus négligeables": "Le modèle échoue à haute pression à cause des interactions."}
+
+
+def with_fact(user: str) -> str:
+    """USER_SMALL plus a short 'fact' field written between the quote and the question: the model decides what it is testing first."""
+    user = user.replace('2. "question" :', '2. "fact" : en une phrase de ton cru, le fait précis que la question teste ;\n3. "question" :', 1)
+    user = re.sub(r'(?m)^([3-5])\. "(answer|wrong|why)"', lambda m: f'{int(m.group(1)) + 1}. "{m.group(2)}"', user)
+    return user.replace('"question":"<question ?>"', '"fact":"<fait testé>","question":"<question ?>"')
+
+
+VARIANTS = {
+    "base": dict(system=SYSTEM, user=USER_SMALL, shots=False, fact=False, temp=0.3),
+    "rules": dict(system=RULES, user=USER_SMALL, shots=False, fact=False, temp=0.3),
+    "shots": dict(system=SYSTEM, user=USER_SMALL, shots=True, fact=False, temp=0.3),
+    "rules_shots": dict(system=RULES, user=USER_SMALL, shots=True, fact=False, temp=0.3),
+    "rules_shots_fact": dict(system=RULES, user=with_fact(USER_SMALL), shots=True, fact=True, temp=0.3),
+    "shots_fact": dict(system=SYSTEM, user=with_fact(USER_SMALL), shots=True, fact=True, temp=0.3),
+    "rules_shots_hot": dict(system=RULES, user=USER_SMALL, shots=True, fact=False, temp=0.6),
+}
+DEFAULT_VARIANT = os.environ.get("QUIZ_PROMPT", "shots_fact")
+
+
+def shot_messages(v: dict, user_tpl: str, mix) -> list:
+    if not v["shots"]:
+        return []
+    ans = SHOT_ANSWER
+    if v["fact"]:
+        d = json.loads(SHOT_ANSWER)
+        for q in d["questions"]:
+            q2 = {"type": q["type"], "quote": q["quote"], "fact": SHOT_FACT[q["quote"]]}
+            q2.update({k: x for k, x in q.items() if k not in q2})
+            q.clear(); q.update(q2)
+        ans = json.dumps(d, ensure_ascii=False)
+    return [{"role": "user", "content": user_tpl.format(title="Gaz parfait", body=SHOT_FICHE, n=2, mix="2 single", avoid="(aucune)")},
+            {"role": "assistant", "content": ans}]
 
 
 MAX_POOL = 200
@@ -459,8 +534,8 @@ class Generator:
         self.slots = threading.Semaphore(int(os.environ.get("QUIZ_CONCURRENCY", "1")))   # one GPU
         self.verdict_slot = threading.Semaphore(2)    # short call: never queued behind long question generation
 
-    def call(self, messages, plain=False, schema=None):
-        req_body = {"model": self.model, "messages": messages, "temperature": 0.4 if plain else (0.3 if self.ctx < 8192 else 0.6),
+    def call(self, messages, plain=False, schema=None, temp=None):
+        req_body = {"model": self.model, "messages": messages, "temperature": temp if temp is not None else 0.4 if plain else (0.3 if self.ctx < 8192 else 0.6),
                     "max_tokens": 500 if plain else self.max_out}
         if schema:
             req_body["response_format"] = {"type": "json_schema", "json_schema": {"name": "questions", "strict": True, "schema": schema}}
@@ -497,20 +572,22 @@ class Generator:
             raise Upstream(MSG_BAD_OUTPUT)
         return text[:900]
 
-    def questions(self, topic, n, avoid):
+    def questions(self, topic, n, avoid, variant=None):
+        v = VARIANTS[variant or DEFAULT_VARIANT]
         if not self.slots.acquire(timeout=30):
             raise Busy(MSG_BUSY)
         pages, schema, n = {}, None, min(n, self.max_n)
         try:
             body = window(topic["body"], self.chars)
-            if self.ctx < 8192:
+            small = self.ctx < 8192
+            if small:
                 pages = candidates(body)
-                schema = schema_small(n, pages)
-            msg = [{"role": "system", "content": SYSTEM},
-                   {"role": "user", "content": (USER_SMALL if self.ctx < 8192 else USER).format(
-                                                           title=topic["title"], body=body, n=n, mix=self.mix(n),
-                                                           avoid="\n".join(f"- {a[:100]}" for a in avoid[-6:]) or "(aucune)")}]
-            raw = self.call(msg, schema=schema)
+                schema = schema_small(n, pages, v["fact"])
+            tpl = v["user"] if small else USER
+            msg = [{"role": "system", "content": v["system"] if small else SYSTEM}] + (shot_messages(v, tpl, self.mix) if small else []) + [
+                   {"role": "user", "content": tpl.format(title=topic["title"], body=body, n=n, mix=self.mix(n),
+                                                          avoid="\n".join(f"- {a[:100]}" for a in avoid[-6:]) or "(aucune)")}]
+            raw = self.call(msg, schema=schema, temp=v["temp"] if small else None)
         finally:
             self.slots.release()
         i = raw.find("{")
