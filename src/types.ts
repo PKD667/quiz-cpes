@@ -10,6 +10,7 @@ export type Question = {
   explanation: string
   evidence: { quote: string; page: number | null }
   figure?: string
+  visualChecked?: true
 }
 
 export type TopicInfo = {

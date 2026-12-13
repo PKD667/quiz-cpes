@@ -5,13 +5,14 @@ Two halves that meet at one directory of files, `topics/`.
 ```
  BUILD (offline, per course update)                    RUNTIME (always on)
  ENS PDFs ──► render ──► see ──► plan ──► draft ──►     topics/*.md ──► quiz API ──► UI
- (camarade)   (camarade) free    free     free    │          ▲            │ USI AI router only
+ (camarade)   (camarade) free    free     free    │          ▲            │ free OpenRouter for questions
                          vision  text     text    ▼          │            ▼
                                         Haiku reviewers ─ accept ──┘   question sets (sqlite)
 ```
 
-Only question generation runs on USI models. Everything in BUILD uses free OpenRouter
-models in `pi` as workers and Haiku 5.5 subagents as the gate.
+The build pipeline uses free OpenRouter models in `pi` as workers and independent reviews as
+its publication gate. At runtime, student answers go only to `usi.decide` on tnp, and the study
+summary goes to the fleet's local chat model.
 
 ## Build
 
@@ -52,14 +53,15 @@ courses, and `exam:` pointers to past-exam questions found in the annales docume
 ## Runtime
 
 `server/app.py` (stdlib Python): serves topic files and generates questions on demand through an
-OpenAI-compatible endpoint (the fleet AI router, `USI_AI_URL`), validates them, caches them.
+OpenAI-compatible endpoint, validates them, and caches them. The fleet uses explicit free OpenRouter
+routes; a developer can instead use the local chat router.
 
 | Route | Purpose |
 |---|---|
 | `GET /quiz/topics` | course -> topic tree (title, concepts, pages, cached question count) |
 | `GET /quiz/topics/{id}` | the study file ("fiche") |
 | `POST /quiz/questions` `{topic, n, seen}` | questions the client has not seen; cached ones return at once |
-| `POST /quiz/grade` `{topic, id, answer}` | free-text answer: whole-word text match first, otherwise cosine similarity of the router's embedding model (`QUIZ_EMBED_MODEL`; right at >= 0.84, "almost" at 0.70-0.84). Numbers in an accepted answer must appear in the student's answer (embeddings blur 5 and 0.5). Falls back to text match if no embedding model is configured or it is down |
+| `POST /quiz/grade` `{topic, id, answer}` | free text: normalized equality, else tnp `/v1/decide`. Correct requires both completeness ≥ 0.94 and compatibility ≥ 0.62; compatible but incomplete is partial. An unavailable scorer gives an explicit manual-check message. Choice questions are scored in code. |
 | `POST /quiz/verdict` `{items:[{topic,id,ok}]}` | 4-5 sentence paragraph in French on what to study, written by the chat model from the missed questions and their course quotes; own concurrency slot so it never waits behind generation; the UI has a plain fallback |
 
 What a generated question must pass before anyone sees it (`validate`):
@@ -96,24 +98,20 @@ with a link to the fiche, and an end-of-series recap of the missed questions. No
 
 ## Running it
 
-The quiz runs as a systemd **user unit of pkd** (`deploy/quiz-cpes.service`, installed by `deploy/install.sh`), not as a service in
-the `servers` repo. On camarade it talks to the fleet router on `127.0.0.1:8081`: questions are written by the router's default chat
-model `lfm3`, free-text answers are graded by its `embed` model. `/home` on camarade is NFS (root cannot write it), so the install
-script logs in as `pkd@camarade`; the build runs there too.
-
-The router runs `lfm3` with its full 128000-token context (servers repo, `services/llm/default.nix`: q8_0 KV cache, vision
-projector on the CPU, 2981 MiB on the GTX 980).
+The quiz runs as a systemd **user unit of pkd** on camarade; indus is its only incoming LAN client and
+terminates TLS without a login gate. The installer builds the UI as `pkd`, because `/home` is NFS. Questions use
+free OpenRouter routes with bounded thinking and a zero price cap. The quiz uses tnp’s Jev v4
+`/v1/decide` for grading and camarade's `lfm3` for the end-of-series study note.
 
 What the model is given for one generation:
 - the **whole fiche** (they are under 10k tokens), its course name and concepts;
 - the **number** of questions (3, 5 or 8 per series) and the **level** (`facile`, `moyen`, `difficile`) with its definition;
 - three **worked examples** written for that level, one per question type, on a subject that is in no course;
-- the questions already asked (up to 40), not to be repeated.
 
-**Grammar-constrained decoding** (llama.cpp turns a JSON schema into a grammar): question types are fixed by position, the number
-of right and wrong answers is exact, and evidence lines are an enum of the real lines of the fiche, so they are verbatim. The
-model writes the question first and cites its 1 to 3 supporting lines after (`cite_after`); the server shuffles the options.
-`QUIZ_FREEFORM=1` selects the unconstrained prompt (figures), for a model able to follow it.
+The local llama.cpp route constrains generation with a JSON schema. The hosted route requests an
+ordinary JSON object for portability across providers and checks the output with the same validator.
+The model writes the question first and cites 1 to 3 supporting lines (`cite_after`). The server
+shuffles choices and removes repeats. `QUIZ_FREEFORM=1` selects the figure-capable prompt.
 
 **Streaming**: `POST /quiz/questions` answers in NDJSON. The server reads the model's reply as it is written, cuts out each
 question object as soon as it closes, validates and caches it, and sends it on. Generation runs in a job per (topic, level) that
@@ -121,11 +119,12 @@ outlives the request; other readers follow the same job.
 
 Cached questions are keyed by `PROMPT_VERSION` and level.
 
-## Open decisions
+## Access
 
-1. **Who may read the fiches.** `GET /quiz/topics/{id}` returns condensed ENS course material to anyone who can reach the site
-   (127.0.0.1:8787 today; nothing is exposed). Keep it behind the PAM gate / LAN before putting a vhost in front of it.
-2. **A vhost / DNS name** is not wired (and the `servers` repo is deliberately untouched).
+The quiz and its condensed course fiches are public; upstream course PDFs are not served. Nginx
+limits question-generation requests globally to protect the free model quota. DNS for
+`unsuspicious.science` is managed separately. The reviewed question bank is an offline pipeline,
+not the source of live questions.
 
 ## Prompt A/B testing (`server/ab.py`)
 `python3 server/ab.py out.json [variants] [n_topics]` runs named prompt variants (`VARIANTS` in `app.py`) on the same topics, seeds and

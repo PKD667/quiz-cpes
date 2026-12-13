@@ -13,7 +13,7 @@ function inputRight(q: Question, answer: string) {
   return (q.accept ?? []).some((x) => a.includes(` ${norm(x)} `))
 }
 
-type Verdict = { ok: boolean; missed: number; wrong: number; close?: boolean; by?: "sens" | "texte" }
+type Verdict = { ok: boolean; missed: number; wrong: number; close?: boolean; by?: "sens" | "texte"; unavailable?: boolean }
 
 function judge(q: Question, picked: number[], text: string): Verdict {
   if (q.type === "input") return { ok: inputRight(q, text), missed: 0, wrong: 0 }
@@ -23,20 +23,13 @@ function judge(q: Question, picked: number[], text: string): Verdict {
   return { ok: missed === 0 && wrong === 0, missed, wrong }
 }
 
-const PRAISE = ["Bravo !", "Exact !", "C'est ça !", "Bien joué !", "Parfait !"]
-const WAITING = [
-  "Je relis ta fiche de cours…",
-  "J'écris des questions à partir de ton cours…",
-  "Je vérifie que chaque question s'appuie sur une phrase de la fiche…",
-  "Encore un instant, les bonnes questions prennent un peu de temps…",
-]
-
-function feedback(q: Question, v: Verdict, i: number) {
-  if (v.ok) return PRAISE[i % PRAISE.length]
-  if (q.type === "input" && v.close) return "Tu t'en approches, mais ce n'est pas assez précis."
-  if (q.type === "multiple" && v.wrong === 0) return `Presque : il manquait ${v.missed} bonne${v.missed > 1 ? "s" : ""} réponse${v.missed > 1 ? "s" : ""}.`
-  if (q.type === "multiple" && v.missed + v.wrong <= 1) return "Presque : une seule proposition à revoir."
-  return "Pas tout à fait."
+function feedback(q: Question, v: Verdict) {
+  if (v.ok) return "Réponse correcte"
+  if (v.unavailable) return "Correction automatique indisponible"
+  if (q.type === "input" && v.close) return "Réponse partielle"
+  if (q.type === "multiple" && v.wrong === 0) return v.missed === 1 ? "1 réponse correcte manquante" : `${v.missed} réponses correctes manquantes`
+  if (q.type === "multiple" && v.missed + v.wrong === 1) return "1 proposition à revoir"
+  return "Réponse incorrecte"
 }
 
 type Props = { mode: { topic: string; title: string } | "review"; onExit: () => void; onFiche: (id: string) => void }
@@ -54,7 +47,6 @@ export function Session({ mode, onExit, onFiche }: Props) {
   const [more, setMore] = useState(false) // further questions are still being written
   const [planned, setPlanned] = useState(0)
   const stream = useRef<AbortController | null>(null)
-  const [wait, setWait] = useState(0)
   const [error, setError] = useState("")
   const [batchEnd, setBatchEnd] = useState(false)
   const [checking, setChecking] = useState(false)
@@ -67,7 +59,7 @@ export function Session({ mode, onExit, onFiche }: Props) {
   const load = useCallback(async () => {
     stream.current?.abort()
     const ctl = (stream.current = new AbortController())
-    setLoading(true); setError(""); setBatchEnd(false); setWait(0); setMore(false)
+    setLoading(true); setError(""); setBatchEnd(false); setMore(false)
     setQueue([]); setI(0); setPicked([]); setText(""); setVerdict(null); setLog([])
     let got = 0
     try {
@@ -84,7 +76,7 @@ export function Session({ mode, onExit, onFiche }: Props) {
       } else {
         const cs = due().slice(0, 15)
         cs.forEach((c) => (topicOf.current[c.q.id] = c.topic))
-        if (!cs.length) throw new Error("Rien à réviser pour le moment : reviens demain, ou entraîne-toi sur un sujet.")
+        if (!cs.length) throw new Error("Aucune révision prévue.")
         setQueue(cs.map((c) => c.q))
       }
     } catch (e) {
@@ -100,11 +92,6 @@ export function Session({ mode, onExit, onFiche }: Props) {
   // the student answered everything that had arrived, and nothing else is coming: show the score
   useEffect(() => { if (!more && !loading && queue.length > 0 && i >= queue.length) setBatchEnd(true) }, [more, loading, queue.length, i])
   useEffect(() => { if (mode !== "review") setLast(mode.topic, mode.title) }, [mode])
-  useEffect(() => {
-    if (!loading) return
-    const t = setInterval(() => setWait((w) => w + 1), 6000)
-    return () => clearInterval(t)
-  }, [loading])
 
   const q = queue[i] as Question | undefined
   const multi = q?.type === "multiple"
@@ -120,7 +107,9 @@ export function Session({ mode, onExit, onFiche }: Props) {
         const g = await api.grade(topicOf.current[q.id] ?? "", q.id, text)
         v = { ok: g.ok, close: g.close, by: g.method, missed: 0, wrong: 0 }
       } catch {
-        v = judge(q, picked, text)      // server unreachable: plain text match, the session goes on
+        const normalize = (s: string) => s.normalize('NFC').trim().toLowerCase().replace(/\s+/gu, ' ')
+        const ok = (q.accept ?? []).some((a) => normalize(a) === normalize(text))
+        v = { ok, missed: 0, wrong: 0, unavailable: !ok }
       } finally {
         setChecking(false)
       }
@@ -159,7 +148,9 @@ export function Session({ mode, onExit, onFiche }: Props) {
   }, [verdict, q])
 
   // Focus follows the flow: new question -> its prompt, answer checked -> the result.
-  useEffect(() => { if (!loading && q && verdict === null) q.type === "input" ? inputRef.current?.focus() : promptRef.current?.focus() }, [q, loading, verdict])
+  useEffect(() => {
+    if (!loading && q && verdict === null) (q.type === "input" ? inputRef : promptRef).current?.focus()
+  }, [q, loading, verdict])
   useEffect(() => { if (verdict) { resultRef.current?.focus(); resultRef.current?.scrollIntoView({ block: "nearest", behavior: "smooth" }) } }, [verdict])
 
   useEffect(() => {
@@ -195,8 +186,7 @@ export function Session({ mode, onExit, onFiche }: Props) {
       {loading && (
         <div className="loading" role="status">
           <div className="spinner" />
-          <p>{topic ? WAITING[Math.min(wait, WAITING.length - 1)] : "Chargement…"}</p>
-          {topic && <small>La première question arrive en quelques dizaines de secondes, les autres suivent pendant que tu réponds.</small>}
+          <p>{topic ? "Génération des questions…" : "Chargement…"}</p>
         </div>
       )}
 
@@ -212,16 +202,14 @@ export function Session({ mode, onExit, onFiche }: Props) {
 
       {!loading && !error && batchEnd && (
         <div className="done">
-          <h3>{right === log.length ? "Sans faute !" : right * 2 >= log.length ? "Bien joué !" : "Continue, ça vient !"}</h3>
+          <h3>Résultat</h3>
           <p className="big">{right} / {log.length}</p>
           <div className="bilan" aria-live="polite">
-            <h4>Ton bilan</h4>
-            {bilan === "loading" && <p className="muted">Je prépare ton bilan…</p>}
-            {bilan === "failed" && <p>{right === log.length ? "Tout est juste : tu peux passer à un autre sujet."
-              : "Relis la fiche du sujet, en particulier les points ci-dessous, puis refais une série."}</p>}
+            <h4>Bilan</h4>
+            {bilan === "loading" && <p className="muted">Synthèse en cours…</p>}
+            {bilan === "failed" && <p>Synthèse indisponible.</p>}
             {bilan !== "loading" && bilan !== "failed" && <p>{bilan}</p>}
           </div>
-          <p>{right === log.length ? "Toutes les réponses étaient bonnes." : "Les questions ratées reviendront en révision, au bon moment."}</p>
           {log.some((a) => !a.ok) && (
             <div className="missed">
               <h4>À revoir</h4>
@@ -237,7 +225,7 @@ export function Session({ mode, onExit, onFiche }: Props) {
       )}
 
       {!loading && !error && !batchEnd && !q && more && (
-        <div className="loading" role="status"><div className="spinner" /><p>La question suivante arrive…</p></div>
+        <div className="loading" role="status"><div className="spinner" /><p>Génération de la question suivante…</p></div>
       )}
 
       {!loading && !error && !batchEnd && q && (
@@ -247,7 +235,7 @@ export function Session({ mode, onExit, onFiche }: Props) {
             <div className="bar"><span style={{ width: `${((i + (verdict ? 1 : 0)) / total) * 100}%` }} /></div>
             <span className="count">Question {i + 1} sur {total}{log.length > 0 && <> · {right} bonne{right > 1 ? "s" : ""} réponse{right > 1 ? "s" : ""}</>}</span>
           </div>
-          {q.type !== "single" && <p className="hint">{multi ? "Plusieurs réponses sont possibles." : "Réponse courte : quelques mots suffisent."}</p>}
+          {q.type !== "single" && <p className="hint">{multi ? "Plusieurs réponses possibles" : "Réponse courte"}</p>}
           <h3 className="prompt" id="prompt" tabIndex={-1} ref={promptRef}><Rich text={q.prompt} /></h3>
           {q.figure && <Figure svg={q.figure} />}
 
@@ -263,7 +251,7 @@ export function Session({ mode, onExit, onFiche }: Props) {
                     <span className="mark" aria-hidden="true">{good ? "✓" : bad ? "✗" : sel ? (multi ? "✓" : "●") : ""}</span>
                     <span className="label"><Rich text={o} /></span>
                     <kbd aria-hidden="true">{k + 1}</kbd>
-                    {verdict !== null && <span className="sr-only">{good ? (sel ? "Bonne réponse, que tu as choisie." : "Bonne réponse, que tu as manquée.") : bad ? "Réponse fausse, que tu as choisie." : ""}</span>}
+                    {verdict !== null && <span className="sr-only">{good ? (sel ? "Réponse correcte sélectionnée." : "Réponse correcte non sélectionnée.") : bad ? "Réponse incorrecte sélectionnée." : ""}</span>}
                   </button>
                 )
               })}
@@ -272,22 +260,21 @@ export function Session({ mode, onExit, onFiche }: Props) {
 
           {q.type === "input" && (
             <input ref={inputRef} className="text-input" value={text} onChange={(e) => setText(e.target.value)}
-              placeholder="Écris ta réponse ici" aria-label="Ta réponse" readOnly={verdict !== null} autoComplete="off" />
+              placeholder="Réponse" aria-label="Réponse" readOnly={verdict !== null} autoComplete="off" />
           )}
 
           {verdict === null ? (
             <div className="row">
               <button className="primary" onClick={() => void check()} disabled={!canCheck}>{checking ? "Correction…" : "Valider"}</button>
-              {!canCheck && <span className="hint">{q.type === "input" ? "Écris ta réponse, puis valide." : "Choisis une réponse (touches 1 à " + (q.options?.length ?? 4) + ")."}</span>}
             </div>
           ) : (
             <div className={`result ${verdict.ok ? "ok" : "ko"}`} ref={resultRef} tabIndex={-1} role="status">
-              <strong>{feedback(q, verdict, i)}</strong>
+              <strong>{feedback(q, verdict)}</strong>
               {q.type === "input" && !verdict.ok && <p>Réponse attendue : <b>{(q.accept ?? []).join(" / ")}</b></p>}
-              {q.type === "input" && verdict.by === "sens" && <p className="hint">Ta réponse a été comparée à la réponse attendue par le sens, pas mot à mot.</p>}
+              {q.type === "input" && verdict.by === "sens" && <p className="hint">Correction par comparaison du sens.</p>}
               <p className="expl"><Rich text={q.explanation} /></p>
               <blockquote className="evidence">
-                <span className="from">Dans ton cours</span>
+                <span className="from">Extrait de la fiche</span>
                 « <Rich text={q.evidence.quote} /> »
                 <footer>
                   {q.evidence.page != null && <>p.{q.evidence.page}{" · "}</>}
@@ -295,12 +282,12 @@ export function Session({ mode, onExit, onFiche }: Props) {
                 </footer>
               </blockquote>
               <div className="row">
-                <button className="primary" onClick={next}>{i + 1 < queue.length || more ? "Question suivante" : "Voir mon score"}</button>
-                {q.type === "input" && !verdict.ok && <button onClick={overrideRight}>J'avais juste</button>}
+                <button className="primary" onClick={next}>{i + 1 < queue.length || more ? "Question suivante" : "Voir le résultat"}</button>
+                {q.type === "input" && !verdict.ok && <button onClick={overrideRight}>Marquer comme correcte</button>}
               </div>
             </div>
           )}
-          <p className="keys" aria-hidden="true">Astuce : <kbd>1</kbd>–<kbd>6</kbd> pour choisir, <kbd>↵</kbd> pour valider, <kbd>Échap</kbd> pour quitter.</p>
+          <p className="keys" aria-hidden="true"><kbd>1</kbd>–<kbd>6</kbd> Sélection · <kbd>↵</kbd> Validation · <kbd>Échap</kbd> Retour</p>
         </article>
       )}
     </section>

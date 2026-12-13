@@ -1,5 +1,5 @@
 [Unit]
-Description=CPES quiz (questions written by the fleet router's lfm3, answers graded by its embed model)
+Description=CPES quiz (free OpenRouter questions, fleet decision grading)
 After=network.target
 
 [Service]
@@ -7,12 +7,14 @@ Type=simple
 WorkingDirectory=%h/code/quiz-cpes
 Environment=QUIZ_TOPICS=%h/code/quiz-cpes/topics
 Environment=QUIZ_STATIC=%h/code/quiz-cpes/dist
-Environment=QUIZ_DB=%h/.local/share/quiz-cpes/quiz.sqlite
+Environment=QUIZ_DB=%h/.local/share/quiz-cpes/quiz-free.sqlite
 Environment=QUIZ_AI_URL=http://127.0.0.1:8081
 Environment=QUIZ_MODEL=lfm3
-Environment=QUIZ_EMBED_MODEL=embed
-Environment=QUIZ_CTX=128000
-Environment=HOST=127.0.0.1
+Environment=QUIZ_OPENROUTER_MODELS=nvidia/nemotron-3.5-super-vl:free,openrouter/free
+Environment=QUIZ_DECIDE_URL=http://192.168.1.103:8093
+Environment=QUIZ_TRUST_PROXY=1
+Environment=HOST=192.168.1.154
+LoadCredential=openrouter-key:%h/.config/quiz-cpes/openrouter-key
 Environment=PORT=8787
 ExecStartPre=/run/current-system/sw/bin/mkdir -p %h/.local/share/quiz-cpes
 ExecStart=/run/current-system/sw/bin/python3 %h/code/quiz-cpes/server/app.py

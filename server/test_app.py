@@ -204,6 +204,19 @@ class Validation(Base):
         q = A.validate(good(prompt="Sur la figure ci-dessous, quel diamètre donne des extinctions majeures ?", figure=SVG), self.topic)
         self.assertIn("<svg", q["figure"])
 
+    def test_source_visual_must_be_attached(self):
+        for prompt in (
+            "Quelles sont les trois origines possibles du génome mitochondrial des pommes domestiques selon la figure 1 ?",
+            "Selon le tableau ci-dessous, quelle valeur constitue le seuil critique ?",
+            "Quelle tendance apparaît sur le graphique ?",
+            "Que montre le diagramme n°2 sur la stabilité ?",
+        ):
+            with self.subTest(prompt), self.assertRaisesRegex(ValueError, "visual that is not attached"):
+                A.validate(good(prompt=prompt), self.topic)
+        q = A.validate(good(prompt="Selon la figure 1, quel diamètre donne des extinctions majeures ?", figure=SVG), self.topic)
+        self.assertIn("<svg", q["figure"])
+        self.assertIs(q["visualChecked"], True)
+
     def test_hostile_llm_output_is_refused(self):
         for name, q in {
             "bool index": good(correct=[True]),
@@ -264,12 +277,12 @@ class Api(Base):
     def test_invalid_questions_are_dropped_not_served(self):
         Fake.reply = json.dumps({"questions": [good(evidence={"quote": "texte inventé par le modèle", "page": 1})] * 3})
         code, r = self.post("/quiz/questions", {"topic": "abc123def456-01", "n": 2})
-        self.assertEqual(code, 502); self.assertIn("Aucune question valable", r["error"])
+        self.assertEqual(code, 502); self.assertEqual(r["error"], A.MSG_NO_QUESTION)
 
     def test_model_down_is_loud(self):
         Fake.reply = None
         code, r = self.post("/quiz/questions", {"topic": "abc123def456-01", "n": 2})
-        self.assertEqual(code, 502); self.assertIn("ne répond pas", r["error"])
+        self.assertEqual(code, 502); self.assertEqual(r["error"], A.MSG_MODEL_DOWN)
         self.assertNotIn("127.0.0.1", r["error"], "router details must not reach the browser")
 
     def test_garbage_model_output(self):
@@ -451,8 +464,9 @@ class Arguments(unittest.TestCase):
     def test_prompt_carries_the_whole_fiche_and_the_arguments(self):
         (messages, schema), = self.fake("cite_after")
         ask = messages[-1]["content"]
-        for part in (self.TOPIC["body"], "S1 - Géo", "cratère", A.LEVELS["difficile"], "écris 3 questions", "Déjà posée ?"):
+        for part in (self.TOPIC["body"], "S1 - Géo", "cratère", A.LEVELS["difficile"], "écris 3 questions"):
             self.assertIn(part, ask)                      # 3 quotable lines: never more questions than evidence
+        self.assertNotIn("Déjà posée ?", ask)          # the model copies from such a list
 
     def test_every_level_has_an_example_of_each_type(self):
         for level in A.LEVELS:

@@ -30,6 +30,8 @@ def run(pw, name, viewport, scheme):
 
     page.goto(base + "/")
     page.wait_for_selector(".course")
+    check(page.locator("h1").inner_text() == "Cours", f"{name}: catalogue has a single functional title")
+    check(page.locator(".tag-line, .hero").count() == 0, f"{name}: no tagline or conversational hero")
     page.locator(".course summary").first.click()
     shot("01-home")
     check(page.locator(".topic").count() >= 1, f"{name}: topics listed")
@@ -83,7 +85,7 @@ def run(pw, name, viewport, scheme):
     check(page.locator(".result.ko").count() == 1, f"{name}: wrong answer reads as wrong")
     check(page.locator(".option.bad").count() == 1 and page.locator(".option.good").count() == 3, f"{name}: q2 marks the wrong pick and the three good options")
     check(page.locator(".option.locked").first.evaluate("e => getComputedStyle(e).opacity") == "1", f"{name}: locked options keep full contrast")
-    check(page.locator(".result strong").inner_text().startswith(("Presque", "Pas tout")), f"{name}: friendly French feedback")
+    check(page.locator(".result strong").inner_text().startswith(("Réponse incorrecte", "1 proposition")), f"{name}: neutral French feedback")
     page.keyboard.press("Enter")
 
     # q3: input with display maths
@@ -110,9 +112,9 @@ def run(pw, name, viewport, scheme):
     shot("10-done")
     check("À revoir" in page.inner_text(".done"), f"{name}: end screen lists the missed question")
     check("5 nouvelles questions" in page.inner_text(".done"), f"{name}: end screen offers a new series")
-    page.wait_for_function("() => !document.querySelector('.bilan')?.innerText.includes('Je prépare')", timeout=120000)
+    page.wait_for_function("() => !document.querySelector('.bilan')?.innerText.includes('Synthèse en cours')", timeout=120000)
     bilan = page.inner_text(".bilan")
-    check(len(bilan) > 80 and "Ton bilan" in bilan, f"{name}: end screen shows a written verdict ({len(bilan)} chars)")
+    check(len(bilan) > 80 and "Bilan" in bilan, f"{name}: end screen shows a written verdict ({len(bilan)} chars)")
 
     # a real course topic, questions written by the real model (generated beforehand)
     page.goto(base + "/#/t/3d3731d13e3f-03/Crises")

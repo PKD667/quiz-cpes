@@ -22,12 +22,13 @@ Config (env): QUIZ_TOPICS, QUIZ_DB, QUIZ_AI_URL (default USI_AI_URL), QUIZ_MODEL
   QUIZ_EMBED_MODEL (+ QUIZ_EMBED_URL, QUIZ_EMBED_OK, QUIZ_EMBED_CLOSE): embedding model for grading free-text answers;
   without it free-text answers are graded by text match only.
 """
-import hashlib, json, math, os, random, re, sqlite3, sys, threading, time, unicodedata, urllib.request, urllib.error
+import hashlib, ipaddress, json, math, os, random, re, sqlite3, sys, threading, time, unicodedata, urllib.request, urllib.error
+from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-PROMPT_VERSION = "4"
+PROMPT_VERSION = "6"
 MAX_N = 10
 GEN_BATCH = 6
 SVG_MAX = 8000
@@ -159,14 +160,24 @@ def norm(s: str) -> str:
     return re.sub(r"[\s$*_`#>\[\]]+", "", s)
 
 
-REF_RE = re.compile(r"fait\s+à\s+retenir|cette\s+section|cette\s+fiche|la\s+fiche|ce\s+passage|le\s+texte|diapositives?|les\s+diapos|ci-dessus|cette\s+question|sur\s+lesquels?\s+porte", re.I)
+REF_RE = re.compile(r"fait\s+à\s+retenir|cette\s+section|cette\s+fiche|la\s+fiche|ce\s+cours|dans\s+le\s+cours|ce\s+passage|le\s+texte|diapositives?|les\s+diapos|ci-dessus|cette\s+question|sur\s+lesquels?\s+porte", re.I)
+VISUAL_RE = re.compile(r"\b(?:fig\.|(?:figures?|sch[ée]mas?|graphiques?|diagrammes?|courbes?|tableaux?|illustrations?|cartes?)\b)", re.I)
+VISUAL_REFERENCE_RE = re.compile(
+    r"\b(?:figures?|fig\.|sch[ée]mas?|graphiques?|diagrammes?|courbes?|tableaux?|illustrations?|cartes?)"
+    r"\s*(?:n[°º]\s*)?\d+\b"
+    r"|\b(?:figures?|sch[ée]mas?|graphiques?|diagrammes?|courbes?|tableaux?|illustrations?|cartes?)"
+    r"\s+(?:ci-dessous|ci-contre|joint(?:e)?|fourni(?:e)?)"
+    r"|\b(?:selon|d['’]apr[èe]s|sur|dans|voir|en observant|[àa] partir de)\s+"
+    r"(?:(?:l[ea]s?|ce(?:tte)?|du|des|aux)\s+|l['’])?"
+    r"(?:figures?|sch[ée]mas?|graphiques?|diagrammes?|courbes?|tableaux?|illustrations?|cartes?)\b", re.I)
 FOREIGN_RE = re.compile("[\u0400-\u04ff\u0590-\u06ff\u0e00-\u0e7f\u3000-\u9fff\uac00-\ud7af]")
 PLACEHOLDER_RE = re.compile(r"^\s*(réponse|réponses|fausse|bonne|erreur|option|proposition)\s*\d*\s*$|<[^>]{0,40}>", re.I)
 
 
 def run_copied(prompt: str, quote: str, k: int = 8) -> bool:
     """True when the question reuses k consecutive words of the quote: it asks to recognise the sentence, not to understand it."""
-    p, qw = norm(prompt).split(), norm(quote).split()
+    # norm() removes whitespace for exact quote matching; it has no word boundaries.
+    p, qw = words(prompt).split(), words(quote).split()
     grams = {tuple(qw[i:i + k]) for i in range(len(qw) - k + 1)}
     return any(tuple(p[i:i + k]) in grams for i in range(len(p) - k + 1))
 
@@ -234,9 +245,13 @@ def validate(q: dict, topic: dict):
             raise ValueError("input needs 1-20 accepted answers of at most 80 characters")
         out["accept"] = [a.strip() for a in acc]
     fig = q.get("figure")
-    if fig and re.search(r"figure|sch[ée]ma|graphique|courbe|diagramme|ci-dessus|ci-dessous", prompt, re.I):
-        out["figure"] = sanitize_svg(str(fig))      # a bad figure rejects the question: the text refers to it
-    # a figure the question never mentions is decoration (small models add them for nothing): dropped
+    if fig and VISUAL_RE.search(prompt):
+        out["figure"] = sanitize_svg(str(fig))      # a bad figure rejects the question
+    if VISUAL_REFERENCE_RE.search(prompt) and "figure" not in out:
+        raise ValueError("question refers to a visual that is not attached")
+    # The browser also replays saved cards; keep their progress but do not
+    # replay older prompts that predate the missing-visual check.
+    out["visualChecked"] = True
     out["id"] = hashlib.sha256((topic["sha"] + norm(prompt)).encode()).hexdigest()[:12]
     return out
 
@@ -620,6 +635,12 @@ def snap_quote(q: dict, body: str, floor: float = 0.82) -> None:
 
 
 class Generator:
+    dedup_evidence = False
+    speculative_refill = True
+
+    def batch_size(self, n):
+        return max(n, GEN_BATCH)
+
     def __init__(self, url, model, ctx=None):
         self.url, self.model = url.rstrip("/"), model
         self.ctx = int(ctx or os.environ.get("QUIZ_CTX", "4096"))          # the router's context for this model
@@ -728,17 +749,21 @@ class Generator:
                    {"role": "user", "content": tpl.format(title=topic["title"], body=body, n=n, mix=self.mix(n), level=LEVELS[level],
                                                           course=topic.get("source", "").split("/")[0] or topic.get("course", ""),
                                                           concepts=", ".join(topic.get("concepts") or []) or "—",
-                                                          avoid="\n".join(f"- {a[:160]}" for a in avoid[-(40 if self.ctx >= 32768 else 6):]) or "(aucune)")}]
+                                                          avoid="(aucune)")}]   # a list here gets copied back: seen_p rejects repeats instead
             good, rejected, seen_p = 0, [], set(norm(x) for x in avoid)
+            seen_quote = {norm(x) for x in used} if self.dedup_evidence else set()
             for q in json_items(self.call_stream(msg, schema=schema, temp=v["temp"] if small else None), "questions"):
                 try:
                     q = expand(q, pages=pages)
                     if isinstance(q, dict):
                         snap_quote(q, topic["body"])
                     out = validate(q, topic)
-                    if norm(out["prompt"]) in seen_p:
-                        raise ValueError("duplicate question")
-                    seen_p.add(norm(out["prompt"]))
+                    prompt_key = norm(out["prompt"])
+                    quote_key = norm(out["evidence"]["quote"])
+                    if prompt_key in seen_p or (self.dedup_evidence and quote_key in seen_quote):
+                        raise ValueError("duplicate question or primary evidence")
+                    seen_p.add(prompt_key)
+                    seen_quote.add(quote_key)
                 except (ValueError, ET.ParseError, AttributeError, TypeError, KeyError) as e:
                     rejected.append(str(e))
                     continue
@@ -747,6 +772,96 @@ class Generator:
             print(f"gen {topic['id']}: {good} ok, {len(rejected)} rejected {rejected[:4]}", file=sys.stderr, flush=True)
         finally:
             self.slots.release()
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class OpenRouterGenerator(Generator):
+    """Use the existing prompt, stream parser and validator with explicitly free API routes."""
+
+    dedup_evidence = True
+    speculative_refill = False
+
+    def __init__(self, models, api_key, local):
+        if not models or not all(re.fullmatch(r"[a-z0-9._-]+/[a-z0-9._-]+:free", m) or m == "openrouter/free"
+                                 for m in models):
+            raise ValueError("QUIZ_OPENROUTER_MODELS must contain only explicit free model IDs")
+        if not api_key:
+            raise ValueError("OpenRouter credential is empty")
+        super().__init__("https://openrouter.ai/api", models[0], ctx=128000)
+        self.models, self.api_key, self.local = models, api_key, local
+        self.opener = urllib.request.build_opener(NoRedirect())
+
+    def batch_size(self, n):
+        return n  # no speculative work on a shared free quota
+
+    @staticmethod
+    def mix(n):
+        kinds = ("input", "single", "multiple")
+        order = ", ".join(kinds[i % len(kinds)] for i in range(n))
+        return f"types dans cet ordre exact : {order}; input est une réponse libre, pas un QCM"
+
+    def verdict(self, *args):
+        # Student outcomes never go to OpenRouter.
+        return self.local.verdict(*args)
+
+    def call_stream(self, messages, schema=None, temp=None):
+        # Different providers support different JSON Schema dialects. Request a
+        # JSON object and leave every content check to the existing validator.
+        final = messages[-1] if messages else {}
+        instructions = ("\nImportant : respecte l'ordre des types, commence par la réponse libre. "
+                        "N'interroge ni sur le programme ni sur ce que le cours dit. "
+                        "Aucune figure, aucun tableau et aucun schéma de la source ne sont affichés : "
+                        "plutôt que les citer, donne dans l'énoncé les données nécessaires. "
+                        "Teste des notions différentes. Cite mot pour mot une ligne qui établit la réponse ; "
+                        "pour un calcul, formule un cas simple et vérifie le résultat avant de l'écrire.")
+        messages = [*messages[:-1], {**final, "content": final["content"] + instructions}] if final.get("role") == "user" else messages
+        body = {"models": self.models, "messages": messages, "stream": True, "max_tokens": 5000,
+                "temperature": temp if temp is not None else 0.3,
+                "response_format": {"type": "json_object"},
+                "provider": {"require_parameters": True, "max_price": {"prompt": 0, "completion": 0, "request": 0}}}
+        attempts = ({"max_tokens": 1024, "exclude": True}, {"enabled": False})
+        for reasoning in attempts:
+            started = False
+            try:
+                for piece in self._request_pieces({**body, "reasoning": reasoning}):
+                    started = True
+                    yield piece
+                if started:
+                    return
+            except Upstream:
+                if started or reasoning == attempts[-1]:
+                    raise
+        raise Upstream(MSG_BAD_OUTPUT)
+
+    def _request_pieces(self, body):
+        req = urllib.request.Request(self.url + "/v1/chat/completions", json.dumps(body).encode(),
+                                     {"Content-Type": "application/json", "Authorization": "Bearer " + self.api_key})
+        deadline = time.monotonic() + 50
+        try:
+            with self.opener.open(req, timeout=30) as r:
+                while line := r.readline(65537):
+                    if len(line) > 65536 or time.monotonic() > deadline:
+                        raise ValueError("overlong OpenRouter response")
+                    if not line.startswith(b"data: "):
+                        continue
+                    data = line[6:].strip()
+                    if data == b"[DONE]":
+                        return
+                    event = json.loads(data)
+                    if event.get("error"):
+                        raise ValueError("OpenRouter stream error")
+                    choices = event.get("choices") or []
+                    piece = choices[0].get("delta", {}).get("content") if choices else None
+                    if isinstance(piece, str) and piece:
+                        yield piece
+        except (OSError, ValueError, TypeError, AttributeError) as e:
+            code = getattr(e, "code", type(e).__name__)
+            print(f"OpenRouter question generation failed: {code}", file=sys.stderr, flush=True)
+            raise Upstream(MSG_MODEL_DOWN) from None
 
 
 def json_items(pieces, key: str):
@@ -778,23 +893,22 @@ def json_items(pieces, key: str):
         raise Upstream(MSG_BAD_OUTPUT)
 
 
-VERDICT_SYSTEM = ("Tu es un tuteur bienveillant qui aide un étudiant français à réviser. Tu écris en français, au tutoiement, "
-                  "sans markdown, sans liste, sans titre.")
+VERDICT_SYSTEM = ("Rédige un bilan factuel en français. Style impersonnel, sans tutoiement ni vouvoiement, "
+                  "sans encouragement, sans markdown, sans liste ni titre.")
 VERDICT_USER = """L'étudiant vient de finir une série de questions de révision.
 Résultat : {right} bonnes réponses sur {total}.
 Questions ratées (avec la phrase du cours qui donne la réponse) :
 {missed}
 Sujets travaillés : {topics}
 
-Écris UN SEUL paragraphe de 4 à 5 phrases courtes : un mot d'encouragement honnête, puis ce qu'il doit revoir en priorité \
-(nomme les notions et les pages des fiches), puis une conseil concret pour la prochaine séance. \
-N'invente rien qui ne figure pas dans les phrases du cours ci-dessus. Pas de liste, pas de titre."""
+Indique en 2 ou 3 phrases courtes les notions à revoir et les pages lorsqu'elles sont indiquées. \
+N'invente rien qui ne figure pas dans les extraits. Pas de liste, pas de titre."""
 
-MSG_BUSY = "Le serveur génère déjà des questions pour d'autres étudiants, réessaie dans un instant."
-MSG_MODEL_DOWN = "Le modèle de génération ne répond pas pour le moment, réessaie dans quelques minutes."
-MSG_BAD_OUTPUT = "Le modèle a donné une réponse inutilisable, réessaie."
-MSG_UNKNOWN_QUESTION = "Cette question n'existe plus, passe à la suivante."
-MSG_NO_QUESTION = "Aucune question valable n'a pu être générée pour ce sujet, réessaie."
+MSG_BUSY = "Service temporairement occupé."
+MSG_MODEL_DOWN = "Génération temporairement indisponible."
+MSG_BAD_OUTPUT = "La génération n’a pas produit de réponse exploitable."
+MSG_UNKNOWN_QUESTION = "Question indisponible."
+MSG_NO_QUESTION = "Aucune question n’a passé la validation pour ce sujet."
 
 
 def words(s: str) -> str:
@@ -810,6 +924,55 @@ def text_match(accept, answer) -> bool:
     """Right if the answer is, or contains as whole words, one accepted form."""
     a = f" {words(answer)} "
     return any(f" {words(x)} " in a for x in accept if words(x))
+
+
+def literal_match(accept, answer):
+    normalize = lambda s: " ".join(unicodedata.normalize("NFC", s).casefold().split())
+    return any(normalize(x) == normalize(answer) for x in accept)
+
+
+class DecisionGrader:
+    """Client for tnp's pinned Jev v4 scorer. The two questions and thresholds
+    come from the held-out French-answer run in quiz-ab/jev4/held.py."""
+
+    questions = [
+        {"q": "La réponse de l'étudiant contient-elle tous les éléments de la réponse attendue ?"},
+        {"q": "La réponse de l'étudiant est-elle compatible avec la réponse attendue, sans rien affirmer de faux ?"},
+    ]
+
+    def __init__(self, url):
+        u = urlsplit(url)
+        if (u.scheme != "http" or not u.hostname or not ipaddress.ip_address(u.hostname).is_private
+                or u.username is not None or not u.port or u.path not in ("", "/") or u.query or u.fragment):
+            raise ValueError("QUIZ_DECIDE_URL must be an internal http://IP:port")
+        self.url = url.rstrip("/") + "/v1/decide"
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        self.slots = threading.BoundedSemaphore(2)
+
+    def grade(self, prompt, answer, accept):
+        body = {"state": f"Question : {prompt}\nRéponse attendue : {' OU '.join(accept)}\nRéponse de l'étudiant : {answer}",
+                "questions": self.questions}
+        req = urllib.request.Request(self.url, json.dumps(body).encode(), {"Content-Type": "application/json"})
+        if not self.slots.acquire(blocking=False):
+            raise Busy(MSG_GRADER_DOWN)
+        try:
+            # tnp unloads Jev when idle to share its GPU. The first request
+            # includes a cold weight load; it has exceeded 20 s on the fleet.
+            with self.opener.open(req, timeout=55) as r:
+                results = json.loads(r.read(16385))["results"]
+            full, compatible = (d["probabilities"]["true"] for d in results)
+            if not all(type(p) in (float, int) and 0 <= p <= 1 for p in (full, compatible)):
+                raise ValueError("invalid decision probability")
+            ok = compatible >= 0.62 and full >= 0.94
+            return {"ok": ok, "close": compatible >= 0.62 and not ok, "score": None, "method": "sens"}
+        except (OSError, ValueError, TypeError, KeyError) as e:
+            print(f"decision grader unavailable: {getattr(e, 'code', type(e).__name__)}", file=sys.stderr, flush=True)
+            raise Upstream(MSG_GRADER_DOWN) from None
+        finally:
+            self.slots.release()
+
+
+MSG_GRADER_DOWN = "Correction automatique indisponible."
 
 
 class Embedder:
@@ -911,8 +1074,9 @@ class Job:
 
 class App:
     def __init__(self, topics: Topics, store: Store, gen: Generator, static: Path | None, limit: RateLimit | None = None,
-                 embedder: "Embedder | None" = None):
+                 embedder: "Embedder | None" = None, grader: "DecisionGrader | None" = None):
         self.topics, self.store, self.gen, self.static, self.embedder = topics, store, gen, static, embedder
+        self.grader = grader
         self.limit = limit or RateLimit()
         self.jobs, self.mu = {}, threading.Lock()
         self.background = threading.Semaphore(1)     # at most one refill nobody waits for: a reader always finds a slot
@@ -936,7 +1100,7 @@ class App:
                 pool = self.store.pool(t, level)
                 known = {q["id"] for q in pool}
                 used = {x["quote"] for q in pool for x in [q["evidence"], *q["evidence"].get("more", [])]}
-                for q in self.gen.stream(t, max(n, GEN_BATCH), [q["prompt"] for q in pool], level=level, used=used):
+                for q in self.gen.stream(t, self.gen.batch_size(n), [q["prompt"] for q in pool], level=level, used=used):
                     if q["id"] not in known:
                         known.add(q["id"])
                         self.store.add(t, [q], level)
@@ -989,6 +1153,11 @@ class App:
         if q.get("type") != "input" or not accept:
             raise ValueError("not a free-text question")
         out = {"expected": accept}
+        if self.grader:
+            # A substring match would accept a sentence that negates the key.
+            if literal_match(accept, answer):
+                return {**out, "ok": True, "close": False, "score": 1.0, "method": "texte"}
+            return {**out, **self.grader.grade(q["prompt"], answer, accept)}
         if text_match(accept, answer):
             return {**out, "ok": True, "close": False, "score": 1.0, "method": "texte"}
         if not self.embedder:
@@ -1032,7 +1201,9 @@ class App:
             raise ValueError("difficulty")
         seen = {x for x in (req.get("seen") or [])[:2000] if isinstance(x, str)}
         fresh = [q for q in self.store.pool(t, level) if q["id"] not in seen]
-        job = self.job(t, level, n, waiting=len(fresh) < n) if len(fresh) < 2 * n else None      # enough in cache: no generation
+        # Don't spend free hosted quota on speculative refill when the cache is sufficient.
+        needed = 2 * n if self.gen.speculative_refill else n
+        job = self.job(t, level, n, waiting=len(fresh) < n) if len(fresh) < needed else None
         return self.lines(t, level, n, fresh[:n], seen, job)
 
     def lines(self, t, level, n, cached, seen, job):
@@ -1056,7 +1227,7 @@ MSG_UNKNOWN_TOPIC = "Sujet inconnu."
 MSG_BAD_REQUEST = "Requête invalide."
 MSG_NOT_FOUND = "Page introuvable."
 MSG_TOO_BIG = "Requête trop volumineuse."
-MSG_RATE = "Trop de demandes : patiente un instant avant de relancer."
+MSG_RATE = "Limite de requêtes atteinte. Réessai possible dans un instant."
 MSG_INTERNAL = "Erreur interne du serveur."
 MAX_BODY = 20_000
 
@@ -1229,11 +1400,23 @@ def main():
     embedder = (Embedder(os.environ.get("QUIZ_EMBED_URL") or ai, embed_model,
                          ok=float(os.environ.get("QUIZ_EMBED_OK", "0.84")), close=float(os.environ.get("QUIZ_EMBED_CLOSE", "0.70")))
                 if embed_model else None)
-    app = App(ts, store, Generator(ai, model), static, embedder=embedder)
+    local = Generator(ai, model)
+    models = os.environ.get("QUIZ_OPENROUTER_MODELS")
+    decide = os.environ.get("QUIZ_DECIDE_URL")
+    if models is not None:
+        creds = os.environ.get("CREDENTIALS_DIRECTORY")
+        if not creds:
+            sys.exit("QUIZ_OPENROUTER_MODELS requires the openrouter-key systemd credential")
+        key = (Path(creds) / "openrouter-key").read_text().strip()
+        gen = OpenRouterGenerator([m.strip() for m in models.split(",")], key, local)
+    else:
+        gen = local
+    app = App(ts, store, gen, static, embedder=embedder, grader=DecisionGrader(decide) if decide else None)
     port = int(os.environ.get("PORT", "8787"))
     srv = BoundedServer((os.environ.get("HOST", "127.0.0.1"), port),
                         make_handler(app, trust_proxy=os.environ.get("QUIZ_TRUST_PROXY") == "1"))
-    print(f"quiz on :{port}, {len(ts.all())} topics, model {model} via {ai}", file=sys.stderr, flush=True)
+    print(f"quiz on :{port}, {len(ts.all())} topics, questions via {models or ai}, decision grader {decide or 'off'}",
+          file=sys.stderr, flush=True)
     srv.serve_forever()
 
 

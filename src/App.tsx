@@ -7,10 +7,6 @@ import type { Course, Fiche, TopicInfo } from "./types"
 
 type View = { k: "home" } | { k: "quiz"; topic: string; title: string } | { k: "review" } | { k: "fiche"; id: string }
 
-const PALETTE = ["#2f5d8a", "#1f7a45", "#9a5b13", "#7a3b8f", "#a23b3b", "#2b7a7a"]
-// A colored initial instead of an emoji: renders on every device, no font needed.
-const hue = (title: string) => PALETTE[[...title].reduce((a, c) => a + c.charCodeAt(0), 0) % PALETTE.length]
-
 class Boundary extends Component<{ children: ReactNode }, { failed: boolean }> {
   state = { failed: false }
   static getDerivedStateFromError() { return { failed: true } }
@@ -18,7 +14,7 @@ class Boundary extends Component<{ children: ReactNode }, { failed: boolean }> {
   render() {
     return this.state.failed ? (
       <div className="error" role="alert">
-        <p>Quelque chose s'est mal passé à l'affichage de cette page.</p>
+        <p>Erreur d’affichage.</p>
         <button onClick={() => { location.hash = "#/"; this.setState({ failed: false }) }}>Retour à l'accueil</button>
       </div>
     ) : this.props.children
@@ -65,12 +61,9 @@ function Home({ go }: { go: (v: View) => void }) {
 
   return (
     <>
-      <section className="hero">
-        <h1>Prêt à réviser ?</h1>
-        <p>Choisis un sujet : les questions sont écrites à partir de tes cours, et chaque réponse te montre la phrase du cours qui la justifie.</p>
-      </section>
+      <h1 className="catalog-title">Cours</h1>
 
-      {saveFailed && <div className="notice" role="alert">Ta progression ne peut pas être enregistrée dans ce navigateur (navigation privée ou stockage plein).</div>}
+      {saveFailed && <div className="notice" role="alert">Progression non enregistrée : stockage du navigateur indisponible.</div>}
 
       {(t.due > 0 || last) && (
         <section className="next" aria-label="Pour continuer">
@@ -90,12 +83,12 @@ function Home({ go }: { go: (v: View) => void }) {
       )}
 
       <fieldset className="prefs">
-        <legend>Tes questions</legend>
-        <label>Niveau{" "}
+        <legend>Paramètres de la série</legend>
+        <label>Difficulté{" "}
           <select value={prefs.level} onChange={(e) => update({ ...prefs, level: e.target.value as Prefs["level"] })}>
-            <option value="facile">Facile : définitions</option>
-            <option value="moyen">Moyen : comprendre et appliquer</option>
-            <option value="difficile">Difficile : relier et raisonner</option>
+            <option value="facile">Facile</option>
+            <option value="moyen">Intermédiaire</option>
+            <option value="difficile">Avancée</option>
           </select>
         </label>
         <label>Par série{" "}
@@ -107,8 +100,8 @@ function Home({ go }: { go: (v: View) => void }) {
         </label>
       </fieldset>
 
-      <input className="search" type="search" placeholder="Chercher un sujet ou une notion…" value={q}
-        onChange={(e) => setQ(e.target.value)} aria-label="Chercher un sujet ou une notion" />
+      <input className="search" type="search" placeholder="Recherche par sujet ou notion" value={q}
+        onChange={(e) => setQ(e.target.value)} aria-label="Recherche par sujet ou notion" />
       {error && <div className="error" role="alert"><p>{error}</p><button onClick={() => location.reload()}>Recharger</button></div>}
       {!courses && !error && <div className="loading" role="status"><div className="spinner" /><p>Chargement des cours…</p></div>}
       {shown.map((c) => {
@@ -117,7 +110,7 @@ function Home({ go }: { go: (v: View) => void }) {
         return (
           <details key={c.id} className="course" open={!!q || shown.length === 1}>
             <summary>
-              <span className="ico" aria-hidden="true" style={{ background: hue(c.title) }}>{name.charAt(0).toUpperCase()}</span>
+              <span className="ico" aria-hidden="true">{name.charAt(0).toUpperCase()}</span>
               <span className="name">{name}</span>
               <small>{started}/{c.topics.length} commencé{started > 1 ? "s" : ""}</small>
             </summary>
@@ -125,7 +118,7 @@ function Home({ go }: { go: (v: View) => void }) {
           </details>
         )
       })}
-      {courses && !shown.length && <p className="empty">{q ? "Aucun sujet ne correspond à ta recherche." : "Aucun sujet disponible pour l'instant."}</p>}
+      {courses && !shown.length && <p className="empty">{q ? "Aucun résultat." : "Aucun sujet disponible."}</p>}
     </>
   )
 }
@@ -173,7 +166,7 @@ export default function App() {
   const home = () => go({ k: "home" })
   return (
     <div className="app">
-      <header className="top"><a href="#/" className="brand">CPES Quiz</a><span className="tag-line">Révise tes cours, question après question</span></header>
+      <header className="top"><a href="#/" className="brand">CPES Quiz</a></header>
       <main>
         <Boundary key={hash(view)}>
           {view.k === "home" && <Home go={go} />}
