@@ -57,3 +57,9 @@ question validator still rejects unsupported quotes and malformed questions. Onl
 question-writing instructions go upstream; the end-of-series verdict goes to the local fleet lfm3.
 Logs: `ssh pkd@camarade journalctl --user -u quiz-cpes`. For an app rollback, the installer prints
 its backup directory (previous `dist`, `app.py` and user unit).
+
+If camarade is offline, `deploy/failover.sh` can temporarily serve the built quiz on tnp with
+an isolated cache and the same Jev grader. The tunnel and redirect affect only the quiz proxy;
+HTTPS and DNS are unchanged. Before removing the failover, deploy the release on camarade and
+verify its private `/quiz/health` from indus; then run `deploy/failover.sh stop`. The failover is
+runtime-only and does not survive a reboot.
