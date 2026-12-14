@@ -15,7 +15,8 @@ Serves topic files and generates questions on demand through an OpenAI-compatibl
 
 Question (what the client receives):
   {id, type: single|multiple|input, prompt, options?, correct?: [index], accept?: [str],
-   explanation, evidence: {quote, page}, figure?: sanitized <svg>}
+   explanation, evidence: {quote, page}, context?: [str], figure?: sanitized <svg>}
+`context` is the material a question is about (lines of the fiche shown with the question, never the answer).
 `prompt`, `options`, `explanation` may contain Markdown-lite and LaTeX ($..$, $$..$$).
 
 Config (env): QUIZ_TOPICS, QUIZ_DB, QUIZ_AI_URL (default USI_AI_URL), QUIZ_MODEL, QUIZ_STATIC, PORT,
@@ -28,7 +29,7 @@ import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-PROMPT_VERSION = "6"
+PROMPT_VERSION = "8"     # also CHECKS in src/store.ts: the browser replays only cards checked by this version
 MAX_N = 10
 GEN_BATCH = 6
 SVG_MAX = 8000
@@ -170,6 +171,40 @@ VISUAL_REFERENCE_RE = re.compile(
     r"|\b(?:selon|d['’]apr[èe]s|sur|dans|voir|en observant|[àa] partir de)\s+"
     r"(?:(?:l[ea]s?|ce(?:tte)?|du|des|aux)\s+|l['’])?"
     r"(?:figures?|sch[ée]mas?|graphiques?|diagrammes?|courbes?|tableaux?|illustrations?|cartes?)\b", re.I)
+# Lines and questions about how a document is organised (an exam's points, question numbers, instructions, duration),
+# not about the course. Fiches made from exam and exercise statements contain such lines; nothing may be asked on them.
+ADMIN_RE = re.compile(
+    r"\b\d+(?:[.,]\d+)?\s*points?\b(?!\s*(?:d['’]|de\b|du\b|des\b))|\bpoints\s+par\s+question|\bbar[èe]me\b"
+    r"|\bQ\s?\d{1,2}(?:\s?[a-h])?(?=\s*[(:;,)]|\s*$|\s+[a-h](?:\s|[;,.)]|$))|\b(?:questions?|exercices?)\s+(?:n[°º]\s*)?\d"
+    r"|\bcopies?\s+s[ée]par[ée]es|\bmin(?:utes)?\s+conseill[ée]es|\b(?:dur[ée]e|date)\s+de\s+l['’](?:examen|[ée]preuve)"
+    r"|\b(?:terme|notion)\s+[àa]\s+d[ée]finir\b", re.I)
+META_RE = re.compile(
+    ADMIN_RE.pattern +
+    r"|\bcombien\s+de\s+points\s+(?:vaut|valent|rapporte|rapportent|compte)"
+    r"|\bl['’]examen\s+(?:final|du\s+\d|de\s+l['’]UE)|\bcet\s+examen\b"
+    r"|\bcet\s+exercice\b|\bl['’]exercice\s+(?:n[°º]\s*)?\d|\bl['’](?:exercice|[ée]nonc[ée])\s+(?:demande|propose|pr[ée]cise)|\bdemande\s+l['’](?:exercice|[ée]nonc[ée])\b"
+    r"|\b(?:doit-on|faut-il|demande-t-on|est-il\s+demand[ée])(?:\W+\w+){0,3}?\W+(?:extraire|r[ée]diger|envisager|traiter|r[ée]pondre|consacrer)\b", re.I)
+# A question about one study, experiment, data set or exercise needs that material shown (context or figure).
+MATERIAL_RE = re.compile(
+    r"\b(?:cette|cet|ces)\s+(?:[ée]tudes?|exp[ée]riences?|exercices?|documents?|articles?|donn[ée]es|mesures|r[ée]sultats|"
+    r"[ée]chantillons?|phylog[ée]nies?|arbres?|figures?|graphiques?|tableaux?|courbes?|cartes?)\b"
+    r"|\b(?:le|du|au|dans\s+le)\s+(?:document|texte\s+[ée]tudi[ée])\b|\bl['’]article\b", re.I)
+# A line that describes a numbered figure or table, or any line of a Schémas section. A question answered only by such
+# lines is about that figure: without the figure itself it would test a caption, so it needs the material shown.
+FIGURE_LINE_RE = re.compile(r"\b(?:figures?|fig\.|tableaux?)\s*(?:n[°º]\s*)?\d", re.I)
+
+
+def figure_lines(body: str) -> set:
+    """norm() of every line in a Schémas section or that describes a figure or a table."""
+    out, in_schemas = set(), False
+    for l in body.split("\n"):
+        if l.startswith("#"):
+            in_schemas = bool(re.match(r"#+\s*Sch[ée]mas", l, re.I))
+            continue
+        text = re.sub(r"^\s*[-*•]\s*", "", l).strip()
+        if text and (in_schemas or FIGURE_LINE_RE.search(text)):
+            out.add(norm(text))
+    return out
 FOREIGN_RE = re.compile("[\u0400-\u04ff\u0590-\u06ff\u0e00-\u0e7f\u3000-\u9fff\uac00-\ud7af]")
 PLACEHOLDER_RE = re.compile(r"^\s*(réponse|réponses|fausse|bonne|erreur|option|proposition)\s*\d*\s*$|<[^>]{0,40}>", re.I)
 
@@ -198,8 +233,11 @@ def validate(q: dict, topic: dict):
         raise ValueError("question copies the quote")
     if any(len(re.findall(r"(?<!\\)\$", str(x))) % 2 for x in [prompt, *(q.get("options") or [])]):
         raise ValueError("unbalanced maths delimiter")
-    if REF_RE.search(unicodedata.normalize("NFC", prompt).replace("\u00a0", " ")):
+    plain = unicodedata.normalize("NFC", prompt).replace("\u00a0", " ")
+    if REF_RE.search(plain):
         raise ValueError("question depends on seeing the fiche")
+    if META_RE.search(plain):
+        raise ValueError("question about a document's organisation, not the course")
     ev = q.get("evidence") or {}
     quote = str(ev.get("quote", "")).strip()
     nq = norm(quote)
@@ -207,6 +245,8 @@ def validate(q: dict, topic: dict):
         raise ValueError("evidence quote has no substance or is too long")
     if nq not in norm(topic["body"]):
         raise ValueError(f"evidence quote is not verbatim in the topic file: {quote[:90]!r}")
+    if ADMIN_RE.search(quote):
+        raise ValueError("evidence is a line about a document's organisation")
     page = ev.get("page")
     if isinstance(page, bool) or not (page is None or isinstance(page, int) or (isinstance(page, str) and len(page) <= 20)):
         raise ValueError("evidence page must be an integer, a short string or null")
@@ -217,6 +257,21 @@ def validate(q: dict, topic: dict):
             if isinstance(m, dict) and isinstance(m.get("quote"), str) and len(m["quote"]) <= 300 and norm(m["quote"]) in norm(topic["body"])]
     if more:
         out["evidence"]["more"] = more[:2]
+    ctx = q.get("context") or []
+    if not isinstance(ctx, list) or len(ctx) > 3 or not all(isinstance(x, str) and 20 <= len(x.strip()) <= 300 for x in ctx):
+        raise ValueError("context must be 0-3 lines of 20-300 characters")
+    ctx = list(dict.fromkeys(x.strip() for x in ctx))
+    proofs = {norm(x["quote"]) for x in [out["evidence"], *out["evidence"].get("more", [])]}
+    for x in ctx:
+        nx = norm(x)
+        if nx not in norm(topic["body"]):
+            raise ValueError("context is not verbatim in the topic file")
+        if ADMIN_RE.search(x):
+            raise ValueError("context is a line about a document's organisation")
+        if any(nx in p or p in nx for p in proofs):
+            raise ValueError("context shows the line that holds the answer")
+    if ctx:
+        out["context"] = ctx
     if t in ("single", "multiple"):
         opts = q.get("options")
         if not isinstance(opts, list) or not 3 <= len(opts) <= 6 or not all(isinstance(o, str) and o.strip() for o in opts):
@@ -244,14 +299,26 @@ def validate(q: dict, topic: dict):
         if not isinstance(acc, list) or not 1 <= len(acc) <= 20 or not all(isinstance(a, str) and 0 < len(a.strip()) <= 80 for a in acc):
             raise ValueError("input needs 1-20 accepted answers of at most 80 characters")
         out["accept"] = [a.strip() for a in acc]
+    if ctx:
+        shown = norm(" ".join(ctx))
+        right = [out["options"][i] for i in out["correct"]] if "options" in out else out["accept"]
+        raw = " ".join(ctx).lower()
+        if any((len(norm(a)) >= 4 and norm(a) in shown) or (re.search(r"\d", a) and re.search(
+                r"(?<![\w.,])" + re.escape(a.strip().lower()) + r"(?![\w]|[.,]\d)", raw)) for a in right):
+            raise ValueError("context gives the answer away")
     fig = q.get("figure")
     if fig and VISUAL_RE.search(prompt):
         out["figure"] = sanitize_svg(str(fig))      # a bad figure rejects the question
-    if VISUAL_REFERENCE_RE.search(prompt) and "figure" not in out:
+    if VISUAL_REFERENCE_RE.search(prompt) and "figure" not in out and "context" not in out:
         raise ValueError("question refers to a visual that is not attached")
-    # The browser also replays saved cards; keep their progress but do not
-    # replay older prompts that predate the missing-visual check.
-    out["visualChecked"] = True
+    if MATERIAL_RE.search(plain) and "figure" not in out and "context" not in out:
+        raise ValueError("question refers to material that is not shown")
+    figs = figure_lines(topic["body"])
+    if "figure" not in out and "context" not in out and all(
+            any(norm(x["quote"]) in f for f in figs) for x in [out["evidence"], *out["evidence"].get("more", [])]):
+        raise ValueError("answer comes from a figure that is not shown")
+    # The browser also replays saved cards; it replays only questions that passed the checks of this version.
+    out["checked"] = PROMPT_VERSION
     out["id"] = hashlib.sha256((topic["sha"] + norm(prompt)).encode()).hexdigest()[:12]
     return out
 
@@ -280,6 +347,10 @@ bonnes propositions (single : un seul indice ; multiple : au moins 2 mais pas to
 - "explanation": 1 à 3 phrases qui expliquent pourquoi, sans répéter la réponse seule
 - "evidence": {{"quote": "<passage COPIÉ MOT POUR MOT de la fiche qui justifie la réponse, 12 à 200 caractères>", \
 "page": <numéro de page cité dans la fiche ou null>}}
+- "context" : [] pour une question de cours. Pour une question sur un cas précis de la fiche (étude, expérience, données, \
+exercice, figure) : 1 à 3 phrases de la fiche, COPIÉES MOT POUR MOT, qui présentent ce cas sans donner la réponse ; \
+elles sont affichées avec la question. Jamais de question sur l'organisation d'un document (points, barème, numéros de \
+questions, consignes, durée d'un examen).
 - "figure" (facultatif, quand un schéma aide vraiment) : un petit <svg> propre. Autorisé : svg avec viewBox, \
 g, line, rect, circle, ellipse, path, polyline, polygon, text, defs, marker ; attributs de dessin usuels. \
 Pas de script, pas de style, pas de lien externe. Largeur utile 300 à 400, texte lisible (font-size 12 ou plus). \
@@ -304,12 +375,21 @@ Pour CHAQUE question, écris les champs dans cet ordre :
 5. "why" : une phrase qui explique la bonne réponse.
 Pour le type "multiple", remplace "answer" par "answers" (2 bonnes réponses) et donne 2 fausses réponses dans "wrong". Pour le type "input", pas de "wrong" : "answer" est un mot, un nombre ou une courte expression. Mathématiques en LaTeX entre $...$ si utile (antislash doublé dans le JSON).
 Chaque question porte sur un fait DIFFÉRENT de la fiche. Questions déjà posées, à ne pas répéter : {avoid}
+Interroge sur le COURS : définitions, mécanismes, propriétés, méthodes, résultats, et raisonnements qui les appliquent. Jamais sur : \
+l'organisation d'un cours ou d'un examen (points, barème, numéros de questions, consignes, durée, programme, objectifs, bibliothèque \
+ou site à utiliser) ; un auteur, un article ou une date de publication en tant que tels ; les données, noms d'échantillons ou étapes \
+d'un exercice, d'un TD ou d'un TP ; une valeur ou une étiquette lue sur une figure ; un détail d'affichage d'un logiciel ; un \
+organisme ou un cas montré seulement comme illustration.
+"context" : une question sur un cas précis de la fiche (une étude, une expérience, des données, un exercice, une figure) doit \
+montrer ce cas : mets dans "context" les 1 à 3 phrases de la fiche qui le présentent, recopiées mot pour mot. Elles sont affichées \
+avec la question : elles ne contiennent PAS la réponse et sont différentes des phrases citées comme justification. \
+Pour une question de cours, "context" est [].
 
 Réponds par UN objet JSON (remplace chaque <...> par du contenu tiré de LA FICHE ci-dessus) :
 {{"questions":[
-{{"type":"single","quote":"<phrase de la fiche>","question":"<question ?>","answer":"<bonne réponse>","wrong":["<erreur plausible>","<autre erreur plausible>","<troisième erreur plausible>"],"why":"<explication>"}},
-{{"type":"multiple","quote":"<...>","question":"<question ?>","answers":["<bonne réponse>","<autre bonne réponse>"],"wrong":["<erreur plausible>","<autre erreur plausible>"],"why":"<...>"}},
-{{"type":"input","quote":"<...>","question":"<question ?>","answer":"<réponse courte>","why":"<...>"}}
+{{"type":"single","context":[],"quote":"<phrase de la fiche>","question":"<question ?>","answer":"<bonne réponse>","wrong":["<erreur plausible>","<autre erreur plausible>","<troisième erreur plausible>"],"why":"<explication>"}},
+{{"type":"multiple","context":[],"quote":"<...>","question":"<question ?>","answers":["<bonne réponse>","<autre bonne réponse>"],"wrong":["<erreur plausible>","<autre erreur plausible>"],"why":"<...>"}},
+{{"type":"input","context":[],"quote":"<...>","question":"<question ?>","answer":"<réponse courte>","why":"<...>"}}
 ]}}"""
 
 
@@ -330,7 +410,7 @@ def candidates(text: str, cap: int = 220):
         m = PAGE_AT_END.search(l)
         if m:
             page, l = int(m.group(1)), l[:m.start()].strip()
-        if NOTE_LINE.search(l) or len(re.sub(r"[\W\d_]", "", re.sub(r"\$[^$]*\$", "", l))) < 20:
+        if NOTE_LINE.search(l) or ADMIN_RE.search(l) or len(re.sub(r"[\W\d_]", "", re.sub(r"\$[^$]*\$", "", l))) < 20:
             continue            # working notes, and lines that are mostly formula (no words to ask about)
         if 30 <= len(l) <= 280 and l not in out:
             out[l] = page
@@ -364,7 +444,8 @@ def schema_small(n: int, quotes, fact: bool = False, mode: str = "line"):
                       "multiple": ({"answers": arr(s_(1, 120), 2, 2), "wrong": wrong(2)}, ["answers", "wrong"]),
                       "input": ({"answer": s_(1, 80)}, ["answer"])}[kind]
         pre = {"fact": s_(15, 200)} if fact else {}
-        body = {**pre, "question": s_(15, 240), **extra, "why": s_(10, 300)}
+        ctx = arr({"$ref": "#/$defs/line"} if mode == "after" else line, 0, 3)
+        body = {**pre, "context": ctx, "question": s_(15, 240), **extra, "why": s_(10, 300)}
         if mode == "after":
             body["quotes"] = arr({"$ref": "#/$defs/line"}, 1, 3)
             props = {"type": {"const": kind}, **body}
@@ -409,9 +490,11 @@ def expand(item: dict, rnd=random, pages=None) -> dict:
          "evidence": {"quote": item.get("quote"), "page": (pages or {}).get(item.get("quote"), item.get("page"))}}
     if item.get("also"):
         q["evidence"]["more"] = [{"quote": x, "page": (pages or {}).get(x)} for x in item["also"]]
+    if item.get("context"):
+        q["context"] = item["context"]
     if t == "input":
         a = str(item["answer"]).strip()
-        q["accept"] = [a.lower()]
+        q["accept"] = [a]             # matching is case-insensitive; the case is kept for display (LaTeX)
         return q
     good = [str(x).strip() for x in ([item["answer"]] if t == "single" else item["answers"])]
     wrong = [str(x).strip() for x in item["wrong"]]
@@ -536,6 +619,7 @@ def shot_messages(v: dict, user_tpl: str, level: str) -> list:
             q["quotes"] = lines
         if v["fact"]:
             q["fact"] = ex["fact"]
+        q["context"] = []
         q.update({k: ex[k] for k in ("question", "answer", "answers", "wrong", "why") if k in ex})
         if mode == "after":
             q["quotes"] = lines
@@ -572,19 +656,39 @@ class Store:
         return json.loads(row[0]) if row else None
 
     def add(self, topic, qs, level=DEFAULT_LEVEL):
+        """One question per primary evidence line of a fiche: a second question on the same line is not stored, whatever
+        path wrote it (a series would otherwise ask the same thing twice in other words)."""
         ver = f"{PROMPT_VERSION}:{level}"
         with self.lock:
+            taken = {norm(json.loads(j)["evidence"]["quote"]) for (j,) in self.db.execute(
+                "SELECT json FROM q WHERE topic=? AND sha=? AND ver=?", (topic["id"], topic["sha"], ver))}
+            stored = []
             for q in qs:
+                key = norm(q["evidence"]["quote"])
+                if key in taken:
+                    continue
+                taken.add(key)
+                stored.append(q)
                 self.db.execute("INSERT OR IGNORE INTO q VALUES (?,?,?,?,?,?)",
                                 (q["id"], topic["id"], topic["sha"], ver, json.dumps(q, ensure_ascii=False), time.time()))
             self.db.execute("""DELETE FROM q WHERE topic=? AND sha=? AND ver=? AND id NOT IN
                                (SELECT id FROM q WHERE topic=? AND sha=? AND ver=? ORDER BY ts DESC LIMIT ?)""",
                             (topic["id"], topic["sha"], ver, topic["id"], topic["sha"], ver, MAX_POOL))
             self.db.commit()
+        return stored
 
     def counts(self):
         with self.lock:
             return dict(self.db.execute("SELECT topic, COUNT(*) FROM q WHERE ver LIKE ? GROUP BY topic", (PROMPT_VERSION + ":%",)))
+
+    def cached(self):
+        """topic id -> (sha, question) pairs of the current prompt version, every level."""
+        with self.lock:
+            rows = self.db.execute("SELECT topic, sha, json FROM q WHERE ver LIKE ?", (PROMPT_VERSION + ":%",)).fetchall()
+        out = {}
+        for tid, sha, js in rows:
+            out.setdefault(tid, []).append((sha, json.loads(js)))
+        return out
 
     def purge_stale(self, topics):
         """Questions of topic files that changed or vanished are deleted, not kept around."""
@@ -635,6 +739,7 @@ def snap_quote(q: dict, body: str, floor: float = 0.82) -> None:
 
 
 class Generator:
+    judge = None            # judge(topic, questions, rejected) -> the questions a separate call accepted; None serves them all
     dedup_evidence = False
     speculative_refill = True
 
@@ -750,9 +855,19 @@ class Generator:
                                                           course=topic.get("source", "").split("/")[0] or topic.get("course", ""),
                                                           concepts=", ".join(topic.get("concepts") or []) or "—",
                                                           avoid="(aucune)")}]   # a list here gets copied back: seen_p rejects repeats instead
-            good, rejected, seen_p = 0, [], set(norm(x) for x in avoid)
+            good, rejected, valid, seen_p = 0, [], [], set(norm(x) for x in avoid)
             seen_quote = {norm(x) for x in used} if self.dedup_evidence else set()
-            for q in json_items(self.call_stream(msg, schema=schema, temp=v["temp"] if small else None), "questions"):
+            items = json_items(self.call_stream(msg, schema=schema, temp=v["temp"] if small else None), "questions")
+            while True:
+                try:
+                    q = next(items)
+                except StopIteration:
+                    break
+                except Upstream:
+                    if not valid:         # questions already written are still judged; the reader sees the error otherwise
+                        raise
+                    rejected.append("generation stopped early")
+                    break
                 try:
                     q = expand(q, pages=pages)
                     if isinstance(q, dict):
@@ -767,11 +882,68 @@ class Generator:
                 except (ValueError, ET.ParseError, AttributeError, TypeError, KeyError) as e:
                     rejected.append(str(e))
                     continue
+                if self.judge is None:
+                    good += 1
+                    yield out
+                else:
+                    valid.append(out)
+            for out in self.judge(topic, valid, rejected) if valid else ():
                 good += 1
                 yield out
             print(f"gen {topic['id']}: {good} ok, {len(rejected)} rejected {rejected[:4]}", file=sys.stderr, flush=True)
         finally:
             self.slots.release()
+
+
+JUDGE_SYSTEM = ("You review French revision-quiz questions for university students (CPES, ENS). You did not write them. "
+                "Answer only with a JSON object.")
+JUDGE_USER = """Course sheet ("fiche", title: {title}):
+<<<
+{body}
+>>>
+
+Questions generated from this sheet:
+
+{questions}
+
+The student wants to be quizzed on REAL COURSE WORK, what an exam on this course expects them to know: KNOWLEDGE, never
+SPECIFIC DATA. Test: could a student who learned this course, possibly from another teacher's notes, answer with no
+document open, using only what the question and its "Document" lines show? "Quels sont les trois grands domaines du
+vivant ?" passes. "Combien d'espèces sont représentées dans le document B du cours 3 ?" fails, and so does a question
+whose idea is general but whose expected answer is a value, label or example only this sheet's source gives.
+For EACH question:
+1. "kind": what the question tests, exactly one of
+   - "notion": a definition, mechanism, property, method or result of the course (e.g. what K means in Verhulst's model,
+     when H0 is rejected in an ANOVA, which enzyme cuts double-stranded DNA in CRISPR);
+   - "reasoning": applying a notion of the course to a case or a calculation the student must actually reason about;
+   - "logistics": the organisation of a course, exam, project or library (points, durations, syllabus, objectives,
+     instructions, which library, website or database to use);
+   - "citation": who wrote or found something, a paper, a date of publication ("according to X et al., 2016");
+   - "exercise": the data, sample names, values or steps of one exercise, TD or TP ("the list of eight sequences",
+     "how many ATP for 120 forced turns at 2 Hz");
+   - "figure": a value, label or colour read on one figure or slide, or a figure that is not shown;
+   - "interface": a software display detail (a colour, a pane, a prompt symbol);
+   - "example": a detail of one organism or case shown only as an illustration, not as something to learn.
+   - "study": a number, percentage, method or finding of one particular study, paper or data set that the course presents
+     as a case ("what percentage of retracted articles did the 45 editors handle"), rather than a general result.
+   When in doubt between "notion" and another kind, choose the other kind.
+2. "correct": true if the marked answer is right and every other option is really wrong, by the sheet and sound science.
+3. "clear": true if it is understandable without the sheet and the question does not give its answer away.
+4. "why": a few words when the kind is not notion/reasoning or something is false, else "".
+Reply with {{"verdicts":[{{"n":1,"kind":"notion","correct":true,"clear":true,"why":""}}, ...]}}, one entry per question."""
+JUDGE_KINDS = {"notion", "reasoning"}
+
+
+def judge_view(n: int, q: dict) -> str:
+    out = [f"[{n}] ({q['type']})"]
+    out += [f"Document: {x}" for x in q.get("context", [])]
+    out.append("Question: " + q["prompt"])
+    if "options" in q:
+        out += [f"  {'✓' if i in q['correct'] else '✗'} {o}" for i, o in enumerate(q["options"])]
+    else:
+        out.append("Accepted answers: " + " | ".join(q["accept"]))
+    out.append("Explanation: " + q["explanation"])
+    return "\n".join(out)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -798,6 +970,39 @@ class OpenRouterGenerator(Generator):
     def batch_size(self, n):
         return n  # no speculative work on a shared free quota
 
+    def judge(self, topic, questions, rejected):
+        """A second call, which did not write them, keeps only the questions a teacher would ask on this course: real course
+        work, right answer, clear. One call per batch (the free quota is counted in requests). No verdict, no question."""
+        listing = "\n\n".join(judge_view(i + 1, q) for i, q in enumerate(questions))
+        messages = [{"role": "system", "content": JUDGE_SYSTEM},
+                    {"role": "user", "content": JUDGE_USER.format(title=topic["title"], body=topic["body"], questions=listing)}]
+        body = {"models": self.models, "messages": messages, "stream": True, "max_tokens": 3000, "temperature": 0,
+                "response_format": {"type": "json_object"},
+                "provider": {"require_parameters": True, "max_price": {"prompt": 0, "completion": 0, "request": 0}}}
+        verdicts = {}
+        for reasoning in ({"max_tokens": 1024, "exclude": True}, {"enabled": False}):   # as for generation: then without thinking
+            try:
+                for v in json_items(self._request_pieces({**body, "reasoning": reasoning}), "verdicts"):
+                    n = v.get("n") if isinstance(v, dict) else None
+                    n = int(n) if isinstance(n, str) and n.isdigit() else n
+                    if type(n) is int and 1 <= n <= len(questions):
+                        verdicts[n] = v
+            except Upstream:
+                pass
+            if verdicts:                  # a missing verdict rejects its question; it does not cost another request
+                break
+        if not verdicts:
+            rejected.append("judge unavailable")
+            return []
+        kept = []
+        for i, q in enumerate(questions, 1):
+            v = verdicts.get(i) or {}
+            if v.get("kind") in JUDGE_KINDS and v.get("correct") is True and v.get("clear") is True:
+                kept.append(q)
+            else:
+                rejected.append(f"judge: {v.get('kind')}: {str(v.get('why') or 'no verdict')[:80]}")
+        return kept
+
     @staticmethod
     def mix(n):
         kinds = ("input", "single", "multiple")
@@ -815,7 +1020,7 @@ class OpenRouterGenerator(Generator):
         instructions = ("\nImportant : respecte l'ordre des types, commence par la réponse libre. "
                         "N'interroge ni sur le programme ni sur ce que le cours dit. "
                         "Aucune figure, aucun tableau et aucun schéma de la source ne sont affichés : "
-                        "plutôt que les citer, donne dans l'énoncé les données nécessaires. "
+                        "plutôt que les citer, donne dans l'énoncé ou dans context les données nécessaires. "
                         "Teste des notions différentes. Cite mot pour mot une ligne qui établit la réponse ; "
                         "pour un calcul, formule un cas simple et vérifie le résultat avant de l'écrire.")
         messages = [*messages[:-1], {**final, "content": final["content"] + instructions}] if final.get("role") == "user" else messages
@@ -903,6 +1108,49 @@ Sujets travaillés : {topics}
 
 Indique en 2 ou 3 phrases courtes les notions à revoir et les pages lorsqu'elles sont indiquées. \
 N'invente rien qui ne figure pas dans les extraits. Pas de liste, pas de titre."""
+
+def echoes(text: str, source: str, run: int = 8) -> bool:
+    """True if `text` repeats `run` consecutive words of `source`: an echo, not a summary."""
+    a, b = words(text).split(), words(source).split()
+    grams = {tuple(b[i:i + run]) for i in range(len(b) - run + 1)}
+    return any(tuple(a[i:i + run]) in grams for i in range(len(a) - run + 1))
+
+
+STOP = set("quel quelle quels quelles sont dans avec pour comment pourquoi lors entre leur leurs cette ces elle elles "
+           "peut peuvent quoi quand donne donnent faut quelle resulte resultent designe signifie appelle nomme permet "
+           "permettent caracterise definit definition".split())
+
+
+def stems(prompt: str) -> set:
+    """Content words of a question, cut to 6 letters so that désaminée and désamination meet."""
+    return {w[:6] for w in words(prompt).split() if len(w) >= 4 and w not in STOP}
+
+
+def answer_of(q: dict) -> set:
+    return {norm(x) for x in (q.get("accept") or [q["options"][i] for i in q.get("correct", [])])}
+
+
+def same_question(a: dict, b: dict) -> bool:
+    """Two questions asking the same thing in other words: every content word of the shorter prompt is in the longer
+    one, or most are and the expected answer is the same. A distinct term (transition / transversion) keeps them apart."""
+    x, y = stems(a["prompt"]), stems(b["prompt"])
+    small = min(x, y, key=len)
+    if len(small) < 2:
+        return False
+    return small <= (y if small is x else x) or (len(x & y) / len(small) >= 0.75 and bool(answer_of(a) & answer_of(b)))
+
+
+def plain_bilan(right: int, total: int, reread: dict) -> str:
+    """The bilan without a model: the score and what to reread, fiche by fiche, with pages."""
+    head = f"{right} bonne{'s' if right > 1 else ''} réponse{'s' if right > 1 else ''} sur {total}."
+    if not reread:
+        return head + " Toutes les réponses sont justes."
+    parts = []
+    for title, pages in reread.items():
+        ps = sorted(pages)
+        parts.append(title + (f" (p. {', '.join(map(str, ps))})" if ps else ""))
+    return head + " À relire : " + " ; ".join(parts) + "."
+
 
 MSG_BUSY = "Service temporairement occupé."
 MSG_MODEL_DOWN = "Génération temporairement indisponible."
@@ -1103,8 +1351,8 @@ class App:
                 for q in self.gen.stream(t, self.gen.batch_size(n), [q["prompt"] for q in pool], level=level, used=used):
                     if q["id"] not in known:
                         known.add(q["id"])
-                        self.store.add(t, [q], level)
-                        job.push(q)
+                        for kept in self.store.add(t, [q], level):     # not stored (same line as a cached one): not sent
+                            job.push(kept)
                 if len(job.items) >= n:
                     break
         except (Upstream, Busy) as e:
@@ -1131,6 +1379,30 @@ class App:
         for c in courses.values():
             c["topics"].sort(key=lambda x: (x["doc"], x["pages"][0]))
         return {"courses": sorted(courses.values(), key=lambda c: c["title"])}
+
+    def coverage(self):
+        """Question-to-course coverage. The knowledge lines of a fiche are the lines a question may cite (candidates,
+        without figure captions); a line is covered when a cached question cites it as evidence. Reported per fiche,
+        per course and overall, with how many fiches have any question and a full series (>= 5)."""
+        cached = self.store.cached()
+        fiches, courses = [], {}
+        for t in sorted(self.topics.all().values(), key=lambda t: t["id"]):
+            lines = {norm(l) for l in candidates(t["body"], cap=10 ** 6)} - figure_lines(t["body"])
+            qs = [q for sha, q in cached.get(t["id"], []) if sha == t["sha"]]
+            cited = {norm(x["quote"]) for q in qs for x in [q["evidence"], *q["evidence"].get("more", [])]}
+            covered = sum(1 for l in lines if any(c and (c in l or l in c) for c in cited))
+            f = {"id": t["id"], "course": t["course"], "title": t["title"], "questions": len(qs),
+                 "lines": len(lines), "covered": covered}
+            fiches.append(f)
+            c = courses.setdefault(t["course"], {"id": t["course"], "title": t["source"].split("/")[0]})
+            for k, v in (("fiches", 1), ("with_questions", bool(qs)), ("full", len(qs) >= 5),
+                         ("questions", len(qs)), ("lines", len(lines)), ("covered", covered)):
+                c[k] = c.get(k, 0) + int(v)
+        total = {k: sum(c[k] for c in courses.values())
+                 for k in ("fiches", "with_questions", "full", "questions", "lines", "covered")}
+        for c in [*courses.values(), total]:
+            c["coverage"] = round(c["covered"] / c["lines"], 3) if c["lines"] else 0.0
+        return {"total": total, "courses": sorted(courses.values(), key=lambda c: c["coverage"]), "fiches": fiches}
 
     def find(self, topic_id, qid):
         t = self.topics.all().get(str(topic_id))
@@ -1176,7 +1448,7 @@ class App:
         items = [x for x in req["items"][:30] if isinstance(x, dict)]
         if not items:
             raise ValueError("no items")
-        missed, topics, right = [], [], 0
+        missed, topics, right, reread = [], [], 0, {}
         for x in items:
             t, q = self.find(x.get("topic"), x.get("id"))
             if t["title"] not in topics:
@@ -1187,7 +1459,17 @@ class App:
             ev = q["evidence"]
             page = f", p.{ev['page']}" if ev.get("page") is not None else ""
             missed.append(f"- {q['prompt'][:200]} → cours ({t['title']}{page}) : « {ev['quote'][:240]} »")
-        return {"text": self.gen.verdict(right, len(items), missed, topics)}
+            pages = reread.setdefault(t["title"], [])
+            if ev.get("page") is not None and ev["page"] not in pages:
+                pages.append(ev["page"])
+        try:
+            text = self.gen.verdict(right, len(items), missed, topics)
+            if echoes(text, VERDICT_USER.split("{")[0], run=6):
+                raise Upstream(MSG_BAD_OUTPUT)          # a small model copied its instructions back
+        except (Upstream, Busy) as e:
+            print(f"bilan written without the model: {e}", file=sys.stderr, flush=True)
+            text = plain_bilan(right, len(items), reread)
+        return {"text": text}
 
     def questions(self, req):
         if not isinstance(req, dict):
@@ -1200,7 +1482,11 @@ class App:
         if level not in LEVELS:
             raise ValueError("difficulty")
         seen = {x for x in (req.get("seen") or [])[:2000] if isinstance(x, str)}
-        fresh = [q for q in self.store.pool(t, level) if q["id"] not in seen]
+        fresh, lines = [], set()
+        for q in self.store.pool(t, level):            # one question per course line and per idea in a series
+            key = norm(q["evidence"]["quote"])
+            if q["id"] not in seen and key not in lines and not any(same_question(q, f) for f in fresh):
+                fresh.append(q); lines.add(key)
         # Don't spend free hosted quota on speculative refill when the cache is sufficient.
         needed = 2 * n if self.gen.speculative_refill else n
         job = self.job(t, level, n, waiting=len(fresh) < n) if len(fresh) < needed else None
@@ -1209,12 +1495,16 @@ class App:
     def lines(self, t, level, n, cached, seen, job):
         """What goes to the browser, one object per line: cached questions at once, then new ones as they are written."""
         sent = {q["id"] for q in cached}
+        lines = {norm(q["evidence"]["quote"]) for q in cached}
+        asked = list(cached)
         for q in cached:
             yield {"question": q}
         if job and len(sent) < n:
             for q in job.follow():
-                if q["id"] not in seen and q["id"] not in sent:
-                    sent.add(q["id"])
+                key = norm(q["evidence"]["quote"])
+                if (q["id"] not in seen and q["id"] not in sent and key not in lines
+                        and not any(same_question(q, a) for a in asked)):
+                    sent.add(q["id"]); lines.add(key); asked.append(q)
                     yield {"question": q}
                     if len(sent) >= n:
                         break
@@ -1307,6 +1597,8 @@ def make_handler(app: App, trust_proxy: bool = False):
                 return self.api(lambda: {"ok": True, "topics": len(app.topics.all())})
             if p == "/quiz/topics":
                 return self.api(app.tree)
+            if p == "/quiz/coverage":
+                return self.api(app.coverage)
             if p.startswith("/quiz/topics/"):
                 def one():
                     t = app.topics.all().get(p.rsplit("/", 1)[1])

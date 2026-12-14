@@ -9,8 +9,9 @@ export type Question = {
   accept?: string[]
   explanation: string
   evidence: { quote: string; page: number | null }
+  context?: string[]
   figure?: string
-  visualChecked?: true
+  checked?: string
 }
 
 export type TopicInfo = {

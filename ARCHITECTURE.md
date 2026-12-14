@@ -68,6 +68,34 @@ What a generated question must pass before anyone sees it (`validate`):
 
 - **Grounded:** `evidence.quote` is a verbatim passage of the topic file (tolerant of bullets,
   page markers, `$`, doubled backslashes; strict on every word). This is the anti-hallucination check.
+- **About the course, not a document:** a question on an exam's or exercise's organisation (points, question or exercise
+  numbers, instructions, duration) is refused, and so is evidence from such a line; those lines are never offered for citing.
+- **Material is shown:** a question about one study, experiment, data set or figure carries `context`, 1-3 verbatim lines of the
+  fiche that present it, shown above the question as "Document". The context may not contain the cited evidence or the right
+  answer. A question whose only evidence is a figure line (a `Schémas` bullet, "Figure N", "Tableau N") without context or
+  figure is refused: it would test a caption. Fiches made only of an exam statement therefore give few or no questions.
+- **Judged by a second call:** on the OpenRouter route, after a batch is written and validated, one more request (a call that
+  did not write the questions) classifies each question: notion, reasoning, logistics, citation, exercise data, figure
+  reading, software interface, illustrative example; and says whether the answer is correct and the question clear. Only
+  notion/reasoning questions that are correct and clear are cached and served; no verdict means no question. Measured
+  against Haiku verdicts on 80 questions: 83% of served questions are real course questions (71% without the judge), 80% kept.
+  The cost is one request per batch, and questions now appear when the whole batch is judged, not one by one.
+- **Overnight bank:** the cache can be pre-filled with questions judged offline by Haiku reviewers (pipeline/BANK.md
+  describes the reviewed bank); they are inserted with the same version and level keys and re-validated on insert.
+- **Knowledge, not data:** the test for every question is whether a student who learned the course, possibly from
+  another teacher's notes, can answer it with no document open. The cached bank was checked by agents taking the quiz
+  blind (they see only what the UI shows, answer, then see the key), twice, independently; a question flagged
+  "specific data" or "bad" by either pass is dropped. On 2026-12-14 this removed 202 of 990 (pass 1: 139, pass 2: 63
+  more). The live judge prompt carries the same test.
+- **Coverage:** `GET /quiz/coverage` reports, per fiche, per course and overall, the share of knowledge lines (lines a
+  question may cite, without figure captions) cited by at least one cached question, and how many fiches have any
+  question or a full series (>= 5). To raise it, writer agents are given each fiche's uncovered lines; their questions
+  pass `validate()` and the same two blind passes before they are loaded (2026-12-14: 8% -> 27%, 1719 of 1849 kept).
+- **No repeats:** the cache keeps one question per primary evidence line of a fiche, and a series skips a question that
+  asks the same thing as one already in it (`same_question`: the shorter prompt's content words all in the longer, or
+  mostly and with the same answer; a distinct term such as transition / transversion keeps two questions apart).
+- **Bilan:** written by the local model (student results never go to OpenRouter); if it fails or copies its
+  instructions back, the server writes it itself: the score and the fiches and pages to reread.
 - **Well-formed:** types `single | multiple | input`, 3-6 distinct options, valid integer answer indices,
   bounded lengths, and no correct option copied into the question statement.
 - **Figures:** optional inline SVG, kept only if the question refers to it, whitelist-sanitized

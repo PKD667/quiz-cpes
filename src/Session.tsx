@@ -236,6 +236,12 @@ export function Session({ mode, onExit, onFiche }: Props) {
             <span className="count">Question {i + 1} sur {total}{log.length > 0 && <> · {right} bonne{right > 1 ? "s" : ""} réponse{right > 1 ? "s" : ""}</>}</span>
           </div>
           {q.type !== "single" && <p className="hint">{multi ? "Plusieurs réponses possibles" : "Réponse courte"}</p>}
+          {q.context && q.context.length > 0 && (
+            <blockquote className="material" aria-label="Document">
+              <span className="from">Document</span>
+              {q.context.map((x, k) => <p key={k}><Rich text={x} /></p>)}
+            </blockquote>
+          )}
           <h3 className="prompt" id="prompt" tabIndex={-1} ref={promptRef}><Rich text={q.prompt} /></h3>
           {q.figure && <Figure svg={q.figure} />}
 
@@ -270,7 +276,7 @@ export function Session({ mode, onExit, onFiche }: Props) {
           ) : (
             <div className={`result ${verdict.ok ? "ok" : "ko"}`} ref={resultRef} tabIndex={-1} role="status">
               <strong>{feedback(q, verdict)}</strong>
-              {q.type === "input" && !verdict.ok && <p>Réponse attendue : <b>{(q.accept ?? []).join(" / ")}</b></p>}
+              {q.type === "input" && !verdict.ok && <p>Réponse attendue : <b><Rich text={(q.accept ?? []).join(" / ")} /></b></p>}
               {q.type === "input" && verdict.by === "sens" && <p className="hint">Correction par comparaison du sens.</p>}
               <p className="expl"><Rich text={q.explanation} /></p>
               <blockquote className="evidence">

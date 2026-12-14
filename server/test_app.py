@@ -24,7 +24,34 @@ reviewed_by: haiku-5.5
 ## Faits
 - Un cratère de plus de 100 km provoque des extinctions majeures (p.43).
 - La relation taux d'extinction et diamètre vient de Raup, 1992 (p.43).
+- L'impact de Chicxulub, au Yucatán, marque la limite Crétacé-Paléogène (p.44).
+- Une couche d'iridium mondiale signe l'origine extraterrestre de l'impact (p.44).
+- Les impacts majeurs éjectent des poussières qui bloquent la photosynthèse (p.44).
+- Le volcanisme des trapps du Deccan est une cause concurrente de la crise (p.44).
+- Les cratères anciens sont effacés par l'érosion et la tectonique des plaques (p.43).
+- Un astroblème est la cicatrice géologique laissée par un impact sur une planète (p.43).
 """
+LINES = ["Un cratère de plus de 100 km provoque des extinctions majeures",
+         "L'impact de Chicxulub, au Yucatán, marque la limite Crétacé-Paléogène",
+         "Une couche d'iridium mondiale signe l'origine extraterrestre de l'impact",
+         "Les impacts majeurs éjectent des poussières qui bloquent la photosynthèse",
+         "Le volcanisme des trapps du Deccan est une cause concurrente de la crise",
+         "Les cratères anciens sont effacés par l'érosion et la tectonique des plaques",
+         "Un astroblème est la cicatrice géologique laissée par un impact sur une planète"]
+
+
+PROMPTS = ["Au-delà de quel diamètre un cratère cause-t-il des extinctions majeures ?",
+           "Quel cratère marque la limite entre Crétacé et Paléogène ?",
+           "Quel élément chimique signe l'origine extraterrestre d'un impact ?",
+           "Quel processus biologique est bloqué par les poussières d'un impact ?",
+           "Quel phénomène volcanique est une cause concurrente de la crise ?",
+           "Pourquoi les cratères anciens sont-ils rarement visibles ?",
+           "Comment nomme-t-on la cicatrice géologique laissée par un impact ?"]
+
+
+def on(i):
+    """Evidence on the i-th line of the fixture: the cache keeps one question per line."""
+    return {"quote": LINES[i % len(LINES)], "page": 43}
 SVG = '<svg viewBox="0 0 100 50"><line x1="0" y1="50" x2="100" y2="0" stroke="black"/><text x="5" y="10" font-size="12">y = x</text></svg>'
 
 
@@ -215,7 +242,7 @@ class Validation(Base):
                 A.validate(good(prompt=prompt), self.topic)
         q = A.validate(good(prompt="Selon la figure 1, quel diamètre donne des extinctions majeures ?", figure=SVG), self.topic)
         self.assertIn("<svg", q["figure"])
-        self.assertIs(q["visualChecked"], True)
+        self.assertEqual(q["checked"], A.PROMPT_VERSION)
 
     def test_hostile_llm_output_is_refused(self):
         for name, q in {
@@ -252,7 +279,7 @@ class Api(Base):
             self.assertIn("extinctions majeures", json.load(r)["body"])
 
     def test_generate_cache_and_seen(self):
-        qs = [good(prompt=f"Question numéro {i} sur le diamètre des cratères ?") for i in range(6)]
+        qs = [good(prompt=PROMPTS[i % len(PROMPTS)], evidence=on(i)) for i in range(6)]
         Fake.reply = json.dumps({"questions": qs})
         code, r = self.post("/quiz/questions", {"topic": "abc123def456-01", "n": 3})
         self.assertEqual(code, 200); self.assertEqual(len(r["questions"]), 3); self.assertEqual(Fake.calls, 1)
@@ -263,7 +290,7 @@ class Api(Base):
 
     def test_cached_questions_are_not_held_up_by_a_running_generation(self):
         import time
-        Fake.reply = json.dumps({"questions": [good(prompt=f"Question numéro {i} sur les cratères ?") for i in range(6)]})
+        Fake.reply = json.dumps({"questions": [good(prompt=PROMPTS[i % len(PROMPTS)], evidence=on(i)) for i in range(6)]})
         self.post("/quiz/questions", {"topic": "abc123def456-01", "n": 2})      # fills the pool (6)
         Fake.gate.clear()                                                        # model now hangs
         t0 = time.time()
@@ -314,11 +341,14 @@ class Api(Base):
 
     def test_only_one_refill_runs_per_topic(self):
         import time
-        Fake.reply = json.dumps({"questions": [good(prompt=f"Question numéro {i} sur les cratères ?") for i in range(6)]})
+        lines = ["Un cratère de plus de 100 km provoque des extinctions majeures",
+                 "La relation taux d'extinction et diamètre vient de Raup, 1992"]   # one question per line: the pool holds 2
+        Fake.reply = json.dumps({"questions": [good(prompt=PROMPTS[i % len(PROMPTS)],
+                                                    evidence={"quote": lines[i % 2], "page": 43}) for i in range(6)]})
         self.post("/quiz/questions", {"topic": "abc123def456-01", "n": 2})          # fills the pool, 1 model call
         Fake.gate.clear()
         for _ in range(6):
-            self.post("/quiz/questions", {"topic": "abc123def456-01", "n": 5})      # each would start a refill
+            self.post("/quiz/questions", {"topic": "abc123def456-01", "n": 2})      # served from the pool; each would start a refill
         Fake.gate.set(); time.sleep(1.0)
         self.assertLessEqual(Fake.calls, 4, f"expected 1 fill + at most 1 refill, of up to 2 rounds each, saw {Fake.calls}")
 
@@ -385,7 +415,8 @@ class SmallModelFormat(unittest.TestCase):
         m = A.expand({"type": "multiple", "quote": "Q", "question": "Quels ?", "answers": ["A", "B"], "wrong": ["C", "D"], "why": "w"}, random.Random(2))
         self.assertEqual(sorted(m["options"][i] for i in m["correct"]), ["A", "B"])
         i = A.expand({"type": "input", "quote": "Q", "question": "Combien ?", "answer": "Quatre", "why": "w"})
-        self.assertEqual(i["accept"], ["quatre"])
+        self.assertEqual(i["accept"], ["Quatre"])           # case kept for display; matching ignores it
+        self.assertTrue(A.text_match(i["accept"], "quatre") and A.literal_match(i["accept"], "QUATRE"))
         self.assertEqual(A.expand({"prompt": "déjà canonique"}), {"prompt": "déjà canonique"})
 
     def test_questions_that_need_the_fiche_or_use_placeholders_are_rejected(self):
@@ -475,7 +506,7 @@ class Arguments(unittest.TestCase):
 
 class Streaming(Base):
     def test_the_first_question_arrives_while_the_model_is_still_writing(self):
-        Fake.reply = json.dumps({"questions": [good(prompt=f"Question numéro {i} sur les cratères ?") for i in range(3)]})
+        Fake.reply = json.dumps({"questions": [good(prompt=PROMPTS[i % len(PROMPTS)], evidence=on(i)) for i in range(3)]})
         with self.store.lock:
             self.store.db.execute("DELETE FROM q"); self.store.db.commit()
         Fake.gate.set(); Fake.release.clear(); Fake.hold.set()
@@ -546,7 +577,7 @@ class RateLimited(unittest.TestCase):
 
 INPUT_Q = {"type": "input", "prompt": "Quel phénomène cosmique est invoqué pour la crise de la fin du Crétacé ?",
            "accept": ["impact de météorite"], "explanation": "Un impact de météorite à Chicxulub est la cause avancée.",
-           "evidence": {"quote": "Un cratère de plus de 100 km provoque des extinctions majeures", "page": 43}}
+           "evidence": {"quote": LINES[1], "page": 44}}
 NUM_Q = {"type": "input", "prompt": "À partir de quel diamètre un cratère provoque-t-il des extinctions majeures ?",
          "accept": ["100 km"], "explanation": "Au-delà de 100 km, les extinctions sont majeures.",
          "evidence": {"quote": "Un cratère de plus de 100 km provoque des extinctions majeures", "page": 43}}
@@ -618,7 +649,7 @@ class Verdict(Base):
         code, r = self.post("/quiz/verdict", {"items": [{"topic": "abc123def456-01", "id": self.q["id"], "ok": False}]})
         self.assertEqual(code, 200); self.assertIn("100 km", r["text"])
         sent = Fake.last_body["messages"][1]["content"]
-        self.assertIn("0 bonnes réponses sur 1", sent); self.assertIn("Un cratère de plus de 100 km", sent)
+        self.assertIn("0 bonnes réponses sur 1", sent); self.assertIn(LINES[1], sent)
         self.assertNotIn("response_format", Fake.last_body)
 
     def test_markdown_is_stripped_and_length_capped(self):
@@ -626,14 +657,184 @@ class Verdict(Base):
         code, r = self.post("/quiz/verdict", {"items": [{"topic": "abc123def456-01", "id": self.q["id"], "ok": True}]})
         self.assertEqual(code, 200); self.assertNotIn("*", r["text"]); self.assertLessEqual(len(r["text"]), 900)
 
-    def test_unusable_reply_and_bad_requests(self):
-        Fake.reply = "ok"
-        item = {"topic": "abc123def456-01", "id": self.q["id"], "ok": True}
-        self.assertEqual(self.post("/quiz/verdict", {"items": [item]})[0], 502)
+    def test_unusable_or_echoed_reply_gives_the_plain_bilan(self):
+        item = {"topic": "abc123def456-01", "id": self.q["id"], "ok": False}
+        for reply in ("ok", "L'étudiant vient de finir une série de questions de révision. Résultat : 0 bonnes réponses sur 1."):
+            with self.subTest(reply):
+                Fake.reply = reply
+                code, r = self.post("/quiz/verdict", {"items": [item]})
+                self.assertEqual(code, 200)
+                self.assertNotIn("étudiant", r["text"]); self.assertIn("0 bonne réponse sur 1", r["text"])
+                self.assertIn("À relire : Crises et météorites", r["text"])
+
+    def test_bad_requests(self):
         self.assertEqual(self.post("/quiz/verdict", {"items": []})[0], 400)
         self.assertEqual(self.post("/quiz/verdict", {"items": "x"})[0], 400)
         self.assertEqual(self.post("/quiz/verdict", {"items": [{"topic": "abc123def456-01", "id": "nope", "ok": False}]})[0], 404)
 
 
+class ExamStatementTest(unittest.TestCase):
+    """Fiches made from exam statements: questions on their organisation are refused, material is shown with the question."""
+    BODY = """## À retenir
+- Q3 (5 points) : à partir des pinsons de Darwin, comparer les formes de bec, extraire deux ou trois axes de variation principaux (p.1).
+## Faits, chiffres, dates, formules
+- Points par question : Q1 a 1 ; Q1 b 1 ; Q1 c 1 ; Q1 d 2 ; Q2 5 ; Q3 5 (p.1).
+- Figure 1 : phylogénie établie à partir de gènes nucléaires de pommes domestiques et de deux pommes sauvages (p.1).
+- Figure 1 : les pommes domestiques se placent près de Malus sieversii, au Kazakhstan et au Xinjiang (p.1).
+- Un groupe monophylétique comprend un ancêtre et tous ses descendants (p.2).
+"""
+    topic = {"body": BODY, "sha": "x"}
+
+    def q(self, **kw):
+        base = {"type": "input", "prompt": "Combien de points vaut la question Q1 c de l'exercice 1 ?", "accept": ["1"],
+                "explanation": "Le barème le dit.", "evidence": {"quote": "Points par question : Q1 a 1 ; Q1 b 1 ; Q1 c 1 ; Q1 d 2 ; Q2 5 ; Q3 5", "page": 1}}
+        base.update(kw)
+        return base
+
+    def test_questions_on_the_exam_itself_are_refused(self):
+        for prompt in ("Combien de points vaut la question Q1 c de l'exercice 1 ?",
+                       "Combien d'axes de variation principaux du bec doit-on extraire à partir des pinsons de Darwin ?",
+                       "Que demande l'exercice sur la domestication ?"):
+            with self.subTest(prompt), self.assertRaisesRegex(ValueError, "organisation"):
+                A.validate(self.q(prompt=prompt, evidence={"quote": "Un groupe monophylétique comprend un ancêtre et tous ses descendants"}), self.topic)
+
+    def test_exam_lines_are_not_evidence_nor_candidates(self):
+        with self.assertRaisesRegex(ValueError, "organisation"):
+            A.validate(self.q(prompt="Quel nombre figure en face de la troisième entrée du relevé ?"), self.topic)
+        self.assertFalse([l for l in A.candidates(self.BODY) if "points" in l or "Q3" in l])
+
+    def test_course_question_needs_no_material(self):
+        q = A.validate(self.q(prompt="Que contient un groupe monophylétique en plus de son ancêtre ?", accept=["tous ses descendants"],
+                              evidence={"quote": "Un groupe monophylétique comprend un ancêtre et tous ses descendants"}), self.topic)
+        self.assertNotIn("context", q)
+
+    def test_material_question_must_show_the_material(self):
+        ask = dict(prompt="Dans cette phylogénie, de quelle pomme sauvage les pommes domestiques sont-elles le plus proches ?",
+                   type="single", options=["Malus sieversii", "Malus sylvestris", "Malus baccata"], correct=[0],
+                   evidence={"quote": "Figure 1 : les pommes domestiques se placent près de Malus sieversii, au Kazakhstan et au Xinjiang"})
+        with self.assertRaisesRegex(ValueError, "material that is not shown"):
+            A.validate(self.q(**ask), self.topic)
+        material = "Figure 1 : phylogénie établie à partir de gènes nucléaires de pommes domestiques et de deux pommes sauvages"
+        q = A.validate(self.q(**ask, context=[material]), self.topic)
+        self.assertEqual(q["context"], [material])
+        with self.assertRaisesRegex(ValueError, "holds the answer"):
+            A.validate(self.q(**ask, context=[ask["evidence"]["quote"]]), self.topic)
+        with self.assertRaisesRegex(ValueError, "not verbatim"):
+            A.validate(self.q(**ask, context=["Une phylogénie inventée de toutes pièces par le modèle"]), self.topic)
+
+    def test_course_wording_is_not_taken_for_exam_instructions(self):
+        for prompt in ("Que mesure le Q10 d'une enzyme ?", "Que représentent Q1 et Q3 sur une boîte à moustaches ?",
+                       "Combien de points d'inflexion a la courbe de Gauss ?", "Que provoque l'exercice physique sur la glycémie ?",
+                       "Que montre l'examen clinique d'un patient anémié ?", "Que dit l'énoncé du théorème de Rolle ?",
+                       "Que doit-on comparer pour tester deux moyennes ?", "Qu'est-ce qu'un ordre partiel ?"):
+            with self.subTest(prompt):
+                self.assertIsNone(A.META_RE.search(prompt))
+        self.assertFalse(A.figure_lines("## Faits\n- Tableau périodique : les éléments sont rangés par numéro atomique (p.2)."))
+        self.assertTrue(A.figure_lines("## Faits\n- Figure 3 : LOD en fonction de dix régions du génome (p.2)."))
+
+    def test_a_numeric_answer_in_the_material_is_refused(self):
+        body = self.BODY + "- Figure 2 : la distance génétique entre dates atteint 0,42 au maximum (p.2).\n"
+        with self.assertRaisesRegex(ValueError, "gives the answer away"):
+            A.validate(self.q(prompt="Dans ces données, quelle distance génétique maximale sépare les souches ?", accept=["0,42"],
+                              evidence={"quote": "Un groupe monophylétique comprend un ancêtre et tous ses descendants"},
+                              context=["Figure 2 : la distance génétique entre dates atteint 0,42 au maximum"]), {"body": body, "sha": "x"})
+
+    def test_browser_replays_only_cards_of_this_version(self):
+        store = (Path(__file__).parent.parent / "src" / "store.ts").read_text()
+        self.assertIn(f'const CHECKS = "{A.PROMPT_VERSION}"', store)
+
+class JudgeTest(unittest.TestCase):
+    """The OpenRouter judge keeps only notion/reasoning questions that are correct and clear; no verdict means no question."""
+    def gen(self, reply):
+        g = A.OpenRouterGenerator(["a/b:free"], "k", None)
+        g.calls = 0
+        def pieces(body):
+            g.calls += 1
+            if reply is None:
+                raise A.Upstream("down")
+            yield json.dumps({"verdicts": reply})
+        g._request_pieces = pieces
+        return g
+
+    def test_only_course_questions_survive(self):
+        topic = {"title": "t", "body": "b"}
+        qs = [dict(good(), id=str(i)) for i in range(4)]
+        g = self.gen([{"n": 1, "kind": "notion", "correct": True, "clear": True},
+                      {"n": 2, "kind": "citation", "correct": True, "clear": True},
+                      {"n": 3, "kind": "reasoning", "correct": False, "clear": True}])
+        rejected = []
+        self.assertEqual([q["id"] for q in g.judge(topic, qs, rejected)], ["0"])
+        self.assertEqual(len(rejected), 3)
+        self.assertIn("no verdict", rejected[-1])
+
+    def test_partial_verdicts_cost_one_request(self):
+        g = self.gen([{"n": "1", "kind": "notion", "correct": True, "clear": True}, {"n": 9, "kind": "notion"}])
+        rejected = []
+        kept = g.judge({"title": "t", "body": "b"}, [dict(good(), id="0"), dict(good(), id="1")], rejected)
+        self.assertEqual([q["id"] for q in kept], ["0"])
+        self.assertEqual(g.calls, 1)
+
+    def test_unavailable_judge_serves_nothing(self):
+        rejected = []
+        g = self.gen(None)
+        self.assertEqual(g.judge({"title": "t", "body": "b"}, [dict(good(), id="0")], rejected), [])
+        self.assertEqual(g.calls, 2)
+        self.assertEqual(rejected, ["judge unavailable"])
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class CoverageTest(unittest.TestCase):
+    def test_share_of_knowledge_lines_cited_by_cached_questions(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d); (d / "t").mkdir(); (d / "t" / "a.md").write_text(TOPIC)
+            ts = A.Topics(d / "t"); t = ts.all()["abc123def456-01"]
+            store = A.Store(str(d / "q.sqlite")); app = A.App(ts, store, None, None)
+            empty = app.coverage()["total"]
+            self.assertEqual((empty["lines"], empty["covered"], empty["with_questions"], empty["coverage"]), (8, 0, 0, 0.0))
+            store.add(t, [A.validate(good(), t)])
+            store.add({**t, "sha": "old"}, [A.validate(good(prompt="Quelle taille de cratère cause des extinctions majeures ?"), t)])
+            cov = app.coverage()
+            self.assertEqual({k: cov["total"][k] for k in ("fiches", "with_questions", "full", "questions", "lines", "covered")},
+                             {"fiches": 1, "with_questions": 1, "full": 0, "questions": 1, "lines": 8, "covered": 1})
+            self.assertEqual(cov["total"]["coverage"], 0.125)
+            self.assertEqual(cov["courses"][0]["id"], "s5-bio")
+            self.assertEqual(cov["fiches"][0]["covered"], 1)
+
+
+class OnePerLineTest(unittest.TestCase):
+    def test_a_second_question_on_the_same_line_is_neither_stored_nor_served(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d); (d / "t").mkdir(); (d / "t" / "a.md").write_text(TOPIC)
+            ts = A.Topics(d / "t"); t = ts.all()["abc123def456-01"]
+            store = A.Store(str(d / "q.sqlite"))
+            a = A.validate(good(), t)
+            b = A.validate(good(prompt="Au-delà de quelle taille un cratère entraîne-t-il des extinctions majeures ?"), t)
+            self.assertEqual([q["id"] for q in store.add(t, [a])], [a["id"]])
+            self.assertEqual(store.add(t, [b]), [])
+            self.assertEqual([q["id"] for q in store.pool(t)], [a["id"]])
+
+
+class SameQuestionTest(unittest.TestCase):
+    """A series never asks the same thing twice in other words; a distinct term keeps two questions apart."""
+    def q(self, prompt, answer):
+        return {"prompt": prompt, "accept": [answer]}
+
+    def test_rewordings_are_the_same_question(self):
+        for a, b in [(self.q("Une cytosine est désaminée spontanément. Quelle base canonique remplace la cytosine lors de la réplication suivante ?", "thymine"),
+                      self.q("Quelle base résulte de la désamination de la cytosine ?", "uracile")),
+                     (self.q("Quelle conséquence peut avoir la dépurination d'une purine sur l'ADN ?", "site abasique"),
+                      self.q("Quelle conséquence peut avoir la dépurination sur l'ADN ?", "délétion")),
+                     (self.q("Avec quelle base canonique la O-6-éthylguanine s'apparie-t-elle lors de la réplication ?", "thymine"),
+                      self.q("Avec quelle base la O-6-éthylguanine s'apparie-t-elle ?", "thymine"))]:
+            with self.subTest(b["prompt"]):
+                self.assertTrue(A.same_question(a, b))
+
+    def test_a_distinct_term_is_another_question(self):
+        for a, b in [(self.q("Quelle est la définition d'une transition parmi les substitutions de bases ?", "purine par purine"),
+                      self.q("Quelle est la définition d'une transversion parmi les substitutions de bases ?", "purine par pyrimidine")),
+                     (self.q("Avec quelle base canonique la 8-oxo-7-hydrodésoxyguanosine s'apparie-t-elle ?", "adénine"),
+                      self.q("Avec quelle base canonique la O-6-éthylguanine s'apparie-t-elle lors de la réplication ?", "thymine"))]:
+            with self.subTest(b["prompt"]):
+                self.assertFalse(A.same_question(a, b))

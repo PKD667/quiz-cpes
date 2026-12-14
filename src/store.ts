@@ -60,8 +60,9 @@ export function amend(q: Question, topic: string, now = Date.now()) {
 
 export const cards = () => Object.values(load())
 export const seenIds = (topic: string) => cards().filter((c) => c.topic === topic).map((c) => c.q.id)
-// Keep progress from old releases, but do not replay unchecked prompts.
-export const due = (now = Date.now()) => cards().filter((c) => c.q.visualChecked && c.due <= now).sort((a, b) => a.due - b.due)
+// Saved cards are replayed only if they passed the server's current checks (its PROMPT_VERSION).
+const CHECKS = "8"
+export const due = (now = Date.now()) => cards().filter((c) => c.q.checked === CHECKS && c.due <= now).sort((a, b) => a.due - b.due)
 export const topicStats = (topic: string) => {
   const cs = cards().filter((c) => c.topic === topic)
   return { seen: cs.length, mastered: cs.filter((c) => c.box >= MASTERED_BOX).length }

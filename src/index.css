@@ -123,3 +123,5 @@ button.big small { font-weight: 400; opacity: .85; }
 .prefs legend { position: absolute; left: -9999px; }
 .prefs label { color: var(--muted); font-size: .875rem; }
 .prefs select { color: var(--ink); background: var(--panel); border: 1px solid var(--line); font: inherit; padding: .4rem .55rem; border-radius: 6px; max-width: 100%; }
+.material { margin: 8px 0 12px; padding: 8px 12px; border-left: 3px solid var(--accent); background: color-mix(in srgb, var(--accent) 6%, transparent); font-size: .95rem; }
+.material p { margin: 4px 0; } .material .from { display: block; font-size: .72rem; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
