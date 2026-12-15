@@ -250,7 +250,10 @@ mise en garde absents du cours ; recopie les formules exactement (en LaTeX entre
 (pas d'autre langue, sauf les termes anglais que le cours emploie) ; relis chaque formule et chaque nombre avant de répondre."""
 
 
-NOTE_RE = re.compile(r"illisible|texte joint|le texte fourni|transcription|\bOCR\b|lecture incertaine|filigrane|watermark", re.I)
+# working notes a model leaves in a fiche. "transcription" alone is NOT one: it is a biology word (gene expression) and used to
+# delete every line that carried it; only the remarks about the attached text are matched.
+NOTE_RE = re.compile(r"illisible|texte joint|le texte fourni|transcription (?:du texte|fournie|de l'image|automatique)|"
+                     r"(?:la|cette|selon la|d'après la) transcription (?:est|semble|indique|ne)|\bOCR\b|lecture incertaine|filigrane|watermark", re.I)
 
 
 def scrub(md: str) -> str:
