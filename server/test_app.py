@@ -916,6 +916,51 @@ class Runtime(Base):
         self.assertIs(getattr(Fake, "last_body", None), before)
 
 
+class Angles(Base):
+    """A notion asked under several angles: the cache keeps them, a series mixes them, a miss brings the notion back differently."""
+
+    def q(self, prompt, line, angle=None, notion=None, **kw):
+        extra = {k: v for k, v in (("angle", angle), ("notion", notion)) if v}
+        return A.validate(good(prompt=prompt, evidence=on(line), **extra, **kw), self.topic)
+
+    def test_angle_and_notion_are_checked_and_kept(self):
+        q = self.q("Pourquoi un très grand cratère cause-t-il des extinctions ?", 0, "why", "extinctions par impact")
+        self.assertEqual((q["angle"], q["notion"]), ("why", "extinctions par impact"))
+        for bad in ({"angle": "wat"}, {"notion": "x"}, {"notion": 5}):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                A.validate(good(**bad), self.topic)
+        self.assertNotIn("angle", A.validate(good(), self.topic))
+
+    def test_same_line_is_kept_once_per_angle(self):
+        opts = dict(options=["une cicatrice", "un volcan", "une faille"], correct=[0])
+        a = self.q("Comment nomme-t-on la cicatrice géologique d'un impact sur une planète ?", 6, "def", **opts)
+        b = self.q("Pourquoi un astroblème garde-t-il la trace d'un impact ancien ?", 6, "why", **opts)
+        c = self.q("Pour quelle raison la trace d'un impact finit-elle par disparaître ?", 6, "why", **opts)
+        kept = [q["id"] for q in self.store.add(self.topic, [a, b, c])]
+        self.assertEqual(kept, [a["id"], b["id"]])
+
+    def test_series_spreads_notions_then_angles_and_brings_a_missed_notion_back_differently(self):
+        pool = [self.q("Quel diamètre de cratère donne des extinctions majeures ?", 0, "def", "cratères et extinctions"),
+                self.q("Pourquoi les cratères anciens sont-ils rarement visibles aujourd'hui ?", 5, "why", "cratères et extinctions"),
+                self.q("Quel cratère marque la limite entre Crétacé et Paléogène ?", 1, "def", "limite K-Pg"),
+                self.q("Quel élément chimique signe l'origine extraterrestre d'un impact ?", 2, "def", "limite K-Pg"),
+                self.q("Pourquoi des poussières d'impact bloquent-elles la photosynthèse ?", 3, "why", "poussières et photosynthèse")]
+        got = A.pick_series(pool, set(), 3)
+        self.assertEqual([notion_of_ for notion_of_ in (q["notion"] for q in got)],
+                         ["cratères et extinctions", "poussières et photosynthèse", "limite K-Pg"])   # new notion, and a new angle before a repeat
+        back = A.pick_series(pool, {pool[0]["id"]}, 2, revisit={pool[0]["id"]})
+        self.assertEqual(back[0]["id"], pool[1]["id"])             # same notion, the other angle, first
+        self.assertEqual(A.pick_series(pool, {q["id"] for q in pool}, 3), [])
+
+    def test_revisit_over_http(self):
+        a = self.q("Quel diamètre de cratère donne des extinctions majeures ?", 0, "def", "cratères et extinctions")
+        b = self.q("Pourquoi les cratères anciens sont-ils rarement visibles aujourd'hui ?", 5, "why", "cratères et extinctions")
+        c = self.q("Quel cratère marque la limite entre Crétacé et Paléogène ?", 1, "def", "limite K-Pg")
+        self.store.add(self.topic, [a, b, c])
+        code, r = self.post("/quiz/questions", {"topic": "abc123def456-01", "n": 1, "seen": [a["id"]], "revisit": [a["id"]]})
+        self.assertEqual(code, 200); self.assertEqual([q["id"] for q in r["questions"]], [b["id"]])
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -398,9 +398,58 @@ def cmd_review(a):
         list(ex.map(one, jobs))
 
 
+def cmd_requests(a):
+    """One request file per fiche for the writers: what to write (notion, angle), the notions with their gloss, where the fiche is."""
+    (OUT / "req").mkdir(parents=True, exist_ok=True)
+    per = collections.Counter()
+    for tid, (n, have) in agreed().items():
+        if not re.search(a.only or SCOPE, f"{n['course']}/{tid}"):
+            continue
+        reqs = requests_for(n, have)
+        if not reqs:
+            continue
+        fiche = next(Path("topics").glob(f"*/{tid}.md"))
+        D.write(OUT / "req" / f"{tid}.json", json.dumps(dict(
+            topic=tid, course=n["course"], title=meta(fiche.read_text(), "title"), fiche=str(fiche),
+            notions=[dict(n=i, name=x["name"], gloss=x["gloss"], has=sorted(have[i])) for i, x in enumerate(n["notions"], 1)],
+            angles={g: ANGLE_HOW[g] for g in ANGLES}, requests=[dict(notion=k, angle=g) for k, g in reqs],
+            out=str(OUT / "w" / f"{tid}.luna.json")), ensure_ascii=False, indent=1))
+        per[n["course"]] += len(reqs)
+    print(dict(per), sum(per.values()), "questions requested")
+
+
+def cmd_check(a):
+    """Validate the questions a writer produced for one fiche with the server's own validate(): the file is
+    {"topic": id, "questions": [{... server question format ..., "notion": n, "angle": "why"}]}. Valid ones are kept in
+    build/notions/w/<topic>.luna.json (what `review` reads); every refusal is printed with its reason, so the writer can fix it."""
+    S = server()
+    topics = {t["id"]: t for t in S.Topics(Path("topics")).all().values()}
+    src = json.loads(Path(a.only).read_text())
+    t = topics[src["topic"]]
+    req = json.loads((OUT / "req" / f"{src['topic']}.json").read_text())
+    asked = {(r["notion"], r["angle"]) for r in req["requests"]}
+    kept, bad = [], 0
+    for i, q in enumerate(src["questions"], 1):
+        try:
+            k, g = int(q.pop("notion")), q.pop("angle")
+            if g not in ANGLES or not 1 <= k <= len(req["notions"]):
+                raise ValueError("notion or angle")
+            S.snap_quote(q, t["body"])
+            out = S.validate(q, t)
+            out["id"] = __import__("hashlib").sha256((t["sha"] + S.norm(out["prompt"])).encode()).hexdigest()[:12]
+            kept.append(dict(q=out, notion=k, angle=g, asked=(k, g) in asked, writer="luna"))
+        except (ValueError, TypeError, KeyError, AttributeError) as e:
+            bad += 1; print(f"question {i}: REFUSED: {e}")
+    (OUT / "w").mkdir(parents=True, exist_ok=True)
+    D.write(OUT / "w" / f"{src['topic']}.luna.json", json.dumps(dict(topic=src["topic"], requests=[[r["notion"], r["angle"]] for r in req["requests"]],
+            kept=kept, rejected={}), ensure_ascii=False, indent=1))
+    print(f"{len(kept)} valid, {bad} refused, of {len(src['questions'])}; asked (notion, angle) pairs covered: "
+          f"{len({(x['notion'], x['angle']) for x in kept} & asked)}/{len(asked)}")
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["notions", "tag", "matrix", "gaps", "write", "review"])
+    ap.add_argument("cmd", choices=["notions", "tag", "matrix", "gaps", "write", "review", "requests", "check"])
     ap.add_argument("--only", default=""); ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--taggers", default="AB"); ap.add_argument("--limit", type=int, default=0)
     a = ap.parse_args()

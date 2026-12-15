@@ -16,7 +16,7 @@ export const topics = () => call<{ courses: Course[] }>("/quiz/topics").then((d)
 export const fiche = (id: string) => call<Fiche>(`/quiz/topics/${encodeURIComponent(id)}`)
 // One question per line (NDJSON), handed over as soon as the server has it.
 export async function questions(
-  req: { topic: string; seen: string[]; n: number; difficulty: string },
+  req: { topic: string; seen: string[]; n: number; difficulty: string; revisit?: string[] },
   onQuestion: (q: Question) => void,
   signal?: AbortSignal,
 ) {

@@ -318,10 +318,59 @@ def validate(q: dict, topic: dict):
     if "figure" not in out and "context" not in out and all(
             any(norm(x["quote"]) in f for f in figs) for x in [out["evidence"], *out["evidence"].get("more", [])]):
         raise ValueError("answer comes from a figure that is not shown")
+    angle, notion = q.get("angle"), q.get("notion")
+    if angle is not None:
+        if angle not in ANGLES:
+            raise ValueError("angle must be one of " + ", ".join(ANGLES))
+        out["angle"] = angle
+    if notion is not None:
+        if not isinstance(notion, str) or not 3 <= len(notion.strip()) <= 160:
+            raise ValueError("notion must be a name of 3-160 characters")
+        out["notion"] = notion.strip()
     # The browser also replays saved cards; it replays only questions that passed the checks of this version.
     out["checked"] = PROMPT_VERSION
     out["id"] = hashlib.sha256((topic["sha"] + norm(prompt)).encode()).hexdigest()[:12]
     return out
+
+
+# The way a notion is questioned: recognise / why / apply / distinguish / limits / interpret. A notion asked under several
+# angles is what lets a student untangle it; a question without an angle is a plain recall question of the old bank.
+ANGLES = ("def", "why", "app", "dis", "lim", "int")
+
+
+def line_key(q: dict):
+    """What makes two questions the same use of the course: the line that answers them and the angle they take on it."""
+    return (norm(q["evidence"]["quote"]), q.get("angle"))
+
+
+def notion_key(q: dict) -> str:
+    return q.get("notion") or norm(q["evidence"]["quote"])
+
+
+def pick_series(pool, seen, n, revisit=()):
+    """The n questions of a series, greedily: first the notions the student just missed (under another angle than the one
+    missed), then notions not yet in the series, then angles not yet in it, then the order of the cache. Never two questions
+    on the same line under the same angle, nor two that ask the same thing."""
+    revisit = set(revisit)
+    missed = [q for q in pool if q["id"] in revisit]
+    want = {notion_key(q): {x.get("angle") for x in missed if notion_key(x) == notion_key(q)} for q in missed}
+    left = [q for q in pool if q["id"] not in seen]
+    chosen, keys = [], set()
+    by_notion, by_angle = {}, {}
+    while left and len(chosen) < n:
+        def rank(iq):
+            i, q = iq
+            nk, an = notion_key(q), q.get("angle")
+            return (0 if nk in want and an not in want[nk] else 1 if nk in want else 2, by_notion.get(nk, 0), by_angle.get(an, 0), i)
+        ok = [(i, q) for i, q in enumerate(left) if line_key(q) not in keys and not any(same_question(q, c) for c in chosen)]
+        if not ok:
+            break
+        i, q = min(ok, key=rank)
+        chosen.append(q); keys.add(line_key(q))
+        by_notion[notion_key(q)] = by_notion.get(notion_key(q), 0) + 1
+        by_angle[q.get("angle")] = by_angle.get(q.get("angle"), 0) + 1
+        left = [x for x in left if x["id"] != q["id"]]
+    return chosen
 
 
 # ------------------------------------------------------------------ generation
@@ -657,15 +706,15 @@ class Store:
         return json.loads(row[0]) if row else None
 
     def add(self, topic, qs, level=DEFAULT_LEVEL):
-        """One question per primary evidence line of a fiche: a second question on the same line is not stored, whatever
-        path wrote it (a series would otherwise ask the same thing twice in other words)."""
+        """One question per primary evidence line and angle of a fiche: a second question on the same line under the same angle is
+        not stored, whatever path wrote it (a series would otherwise ask the same thing twice in other words)."""
         ver = f"{PROMPT_VERSION}:{level}"
         with self.lock:
-            taken = {norm(json.loads(j)["evidence"]["quote"]) for (j,) in self.db.execute(
+            taken = {line_key(json.loads(j)) for (j,) in self.db.execute(
                 "SELECT json FROM q WHERE topic=? AND sha=? AND ver=?", (topic["id"], topic["sha"], ver))}
             stored = []
             for q in qs:
-                key = norm(q["evidence"]["quote"])
+                key = line_key(q)
                 if key in taken:
                     continue
                 taken.add(key)
@@ -1642,11 +1691,10 @@ class App:
         if level not in LEVELS:
             raise ValueError("difficulty")
         seen = {x for x in (req.get("seen") or [])[:2000] if isinstance(x, str)}
-        fresh, lines = [], set()
-        for q in self.store.pool(t, level):            # one question per course line and per idea in a series
-            key = norm(q["evidence"]["quote"])
-            if q["id"] not in seen and key not in lines and not any(same_question(q, f) for f in fresh):
-                fresh.append(q); lines.add(key)
+        revisit = {x for x in (req.get("revisit") or [])[:20] if isinstance(x, str)}
+        pool = self.store.pool(t, level)
+        fresh = pick_series(pool, seen, max(n, 2 * n if self.gen.speculative_refill else n), revisit)
+        lines = {line_key(q) for q in fresh}
         # Don't spend free hosted quota on speculative refill when the cache is sufficient.
         needed = 2 * n if self.gen.speculative_refill else n
         job = self.job(t, level, n, waiting=len(fresh) < n) if len(fresh) < needed else None
@@ -1655,13 +1703,13 @@ class App:
     def lines(self, t, level, n, cached, seen, job):
         """What goes to the browser, one object per line: cached questions at once, then new ones as they are written."""
         sent = {q["id"] for q in cached}
-        lines = {norm(q["evidence"]["quote"]) for q in cached}
+        lines = {line_key(q) for q in cached}
         asked = list(cached)
         for q in cached:
             yield {"question": q}
         if job and len(sent) < n:
             for q in job.follow():
-                key = norm(q["evidence"]["quote"])
+                key = line_key(q)
                 if (q["id"] not in seen and q["id"] not in sent and key not in lines
                         and not any(same_question(q, a) for a in asked)):
                     sent.add(q["id"]); lines.add(key); asked.append(q)

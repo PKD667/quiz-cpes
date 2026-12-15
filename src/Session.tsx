@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import * as api from "./api"
-import { amend, due, getPrefs, record, seenIds, setLast } from "./store"
+import { amend, due, getPrefs, missedIds, record, seenIds, setLast } from "./store"
 import { Figure, Rich } from "./rich"
 import type { Question } from "./types"
+
+const ANGLE_LABEL: Record<NonNullable<Question["angle"]>, string> = {
+  def: "Définir", why: "Comprendre", app: "Appliquer", dis: "Distinguer", lim: "Limites", int: "Interpréter",
+}
 
 const norm = (s: string) =>
   s.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^\p{L}\p{N}\s]/gu, " ").replace(/\s+/g, " ").trim()
@@ -66,7 +70,7 @@ export function Session({ mode, onExit, onFiche }: Props) {
       if (topic) {
         const { n, level } = getPrefs()
         setPlanned(n); setMore(true)
-        await api.questions({ topic, seen: seenIds(topic), n, difficulty: level }, (q) => {
+        await api.questions({ topic, seen: seenIds(topic), n, difficulty: level, revisit: missedIds(topic) }, (q) => {
           if (ctl.signal.aborted) return
           got += 1
           topicOf.current[q.id] = topic
@@ -244,6 +248,7 @@ export function Session({ mode, onExit, onFiche }: Props) {
               {q.context.map((x, k) => <p key={k}><Rich text={x} /></p>)}
             </blockquote>
           )}
+          {q.angle && <p className="angle">{ANGLE_LABEL[q.angle]}{q.notion ? ` · ${q.notion}` : ""}</p>}
           <h3 className="prompt" id="prompt" tabIndex={-1} ref={promptRef}><Rich text={q.prompt} /></h3>
           {q.figure && <Figure svg={q.figure} />}
 

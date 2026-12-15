@@ -70,8 +70,36 @@ def cmd_register(a):
     print("registered", n)
 
 
+def cmd_fix(a):
+    """Rejected fiches of the manual go to a fixer (batch file build/write/manual-<chapter>.json); accepted ones are left for `apply`.
+    The verdict is moved next to the draft so that `driver.py apply` never sees a 'revise' on a luna fiche (it would redraft it
+    from a plan this route does not have)."""
+    for ch in CHAPTERS:
+        items = []
+        for sf in sorted((BUILD / "topics").glob(f"{doc_id(ch)}-*/state.json")):
+            st = json.loads(sf.read_text()); td = sf.parent
+            vf = BUILD / "review" / f"{st['id']}.verdict.json"
+            if st["status"] != "drafted" or not vf.exists():
+                continue
+            v = D.load_verdict(vf)
+            if v["verdict"] != "revise":
+                continue
+            if st["revisions"] >= D.MAX_REVISIONS:
+                st["status"] = "quarantined"; D.write(sf, json.dumps(st, ensure_ascii=False, indent=1))
+                D.fail(f"quarantined {st['id']}", st["title"]); continue
+            items.append(dict(id=st["id"], title=st["title"], draft=str(td / "draft.md"), source=str(td / "source.md"),
+                              issues=v.get("issues") or [v.get("reason")]))
+            vf.rename(td / f"verdict.rev{st['revisions']}.json")
+            st.update(status="fixing", revisions=st["revisions"] + 1)
+            D.write(sf, json.dumps(st, ensure_ascii=False, indent=1))
+        if items:
+            out = BUILD / "write" / f"manual-{ch}.json"
+            D.write(out, json.dumps(items, ensure_ascii=False, indent=1))
+            print(out, len(items), "fiches")
+
+
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(); ap.add_argument("cmd", choices=["prepare", "register"])
+    ap = argparse.ArgumentParser(); ap.add_argument("cmd", choices=["prepare", "register", "fix"])
     a = ap.parse_args(); globals()["cmd_" + a.cmd](a)
     if D.FAILS:
         sys.exit(f"{len(D.FAILS)} failure(s)")

@@ -12,6 +12,8 @@ export type Question = {
   context?: string[]
   figure?: string
   checked?: string
+  notion?: string
+  angle?: "def" | "why" | "app" | "dis" | "lim" | "int"   // how the notion is questioned; absent on old recall questions
 }
 
 export type TopicInfo = {

@@ -63,6 +63,8 @@ export const seenIds = (topic: string) => cards().filter((c) => c.topic === topi
 // Saved cards are replayed only if they passed the server's current checks (its PROMPT_VERSION).
 const CHECKS = "8"
 export const due = (now = Date.now()) => cards().filter((c) => c.q.checked === CHECKS && c.due <= now).sort((a, b) => a.due - b.due)
+// Questions of this fiche the student last got wrong: the server brings their notions back under another angle.
+export const missedIds = (topic: string) => cards().filter((c) => c.topic === topic && c.box === 1 && c.seen > 0).map((c) => c.q.id).slice(0, 10)
 export const topicStats = (topic: string) => {
   const cs = cards().filter((c) => c.topic === topic)
   return { seen: cs.length, mastered: cs.filter((c) => c.box >= MASTERED_BOX).length }
