@@ -178,15 +178,23 @@ network share is the "before" minus them) until the new build is deployed.
 | `GET` main JS bundle | 427 kB, 838 ms | 131 kB gzip, 11 ms server | gzip, kept per file and mtime |
 | `GET /quiz/topics` | 210 kB, 604 ms | 57 kB gzip, ETag, 304 when unchanged | gzip; body built once per change of topics or cache |
 | `GET /quiz/coverage` | 1 223 ms every time | 11 ms (first call 0.8 s) | cached on (topics revision, cache version) |
-| `POST /quiz/verdict` (bilan) | 10 819 ms, and the model's text was discarded each time seen | 56 ms | no model call by default (`QUIZ_BILAN_MODEL=1` turns it back on) |
+| `POST /quiz/verdict` (bilan) | 10 819 ms, and the model's text was discarded each time seen | 56 ms without the model; about 1 s median (p90 2.3 s, max 3.6 s) with it | the model writes one sentence by few-shot completion and code checks it; `QUIZ_BILAN_MODEL=0` switches it off |
 | `POST /quiz/grade`, a non-answer | 3 980 ms median (worst 7 263) | 10 ms | "je ne sais pas", "?", empty: wrong without the grader; same answer twice: judged once |
 | first free-text grade of a session | cold model load, up to 20 s | not measured | `POST /quiz/warm` when a series holds a free-text question, at most every 45 s |
 
-Why the bilan model was dropped: on tnp the failover logs show every bilan since 14 Dec fell back to the server-written text
-("bilan written without the model", 3 of 3), after a wait of about 10 s. The bilan is now written by code: score, then fiches
-worst first with how many were missed, the fiche notions the missed questions were about (the concept sharing most words with the
-question and its evidence line; none named when nothing is shared, 158 of 2 501 questions) and pages. This is a heuristic on the
-fiches' `concepts` field, not a judgement of the student's understanding.
+The bilan, and what Baguettotron can do. The quiz server no longer uses lfm3: the bilan goes to Baguettotron on tnp
+(`QUIZ_AI_URL`, `QUIZ_MODEL=baguettotron`). It is a 321M-parameter model. As a chat it copies the instruction back and runs to
+the token limit (10-11 s, 500 tokens); that is why every bilan since 14 Dec fell back to the server-written text (3 of 3 in the
+failover log). As a few-shot completion (`/v1/completions`, temperature 0, 90 tokens, stop at the newline) it answers in about 1 s
+but continues the examples rather than the student's facts. The server therefore writes the score and, when no sentence from the
+model passes `bilan_ok`, the rest too: fiches worst first with the number missed, pages and the fiche notions the missed questions
+were about (heuristic: the concept sharing most words with the question and its evidence line; none named when nothing is shared,
+158 of 2 501 questions). `bilan_ok` keeps the model's sentence only if every number is a page or number of the missed questions,
+every content word comes from them, and nothing repeats. Measured on 50 simulated sessions of 1-3 fiches (`e2e/bilan_eval.py 50`, 41 with at
+least one miss; the other 9 were all right and need no model): the shots written as full sentences 1 kept, 40 refused; the shots
+reduced to "Revoir <the facts>" 3 kept, 38 refused, the kept ones being "Revoir géom_boxplot (…)" and the like. In practice the
+bilan is the code-written one; the model call costs about 1 s for a few percent of bilans. A larger model on tnp, or a grammar that
+forces the sentence to be built from the facts, would change that; neither is done.
 
 Not changed, and why: question retrieval from the cache is already 15 ms of server time; what a student waits for there is the
 network. A series that outruns the cache still waits for the free OpenRouter models, which is outside this code.

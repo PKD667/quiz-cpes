@@ -96,6 +96,10 @@ class Fake(BaseHTTPRequestHandler):
         Fake.gate.wait(20)
         if Fake.reply is None:
             self.send_response(500); self.end_headers(); return
+        if self.path.endswith("/v1/completions"):
+            body = json.dumps({"choices": [{"text": Fake.reply}]}).encode()
+            self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers()
+            self.wfile.write(body); return
         if Fake.last_body.get("stream"):
             self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
             text, cut = Fake.reply, Fake.reply.find("},") + 2 if Fake.hold.is_set() else 0
@@ -644,28 +648,45 @@ class Verdict(Base):
         super().setUpClass()
         cls.q = A.validate(dict(INPUT_Q), cls.topic); cls.store.add(cls.topic, [cls.q])
 
-    def test_paragraph_is_built_from_the_missed_questions(self):
-        Fake.reply = "Bravo pour cette série. Revois les impacts de météorites, surtout le seuil de 100 km (p.43). La prochaine fois, relis la fiche avant de commencer."
-        code, r = self.post("/quiz/verdict", {"items": [{"topic": "abc123def456-01", "id": self.q["id"], "ok": False}]})
-        self.assertEqual(code, 200); self.assertIn("100 km", r["text"])
-        sent = Fake.last_body["messages"][1]["content"]
-        self.assertIn("0 bonnes réponses sur 1", sent); self.assertIn(LINES[1], sent)
-        self.assertNotIn("response_format", Fake.last_body)
+    ITEM = lambda self, ok=False: {"items": [{"topic": "abc123def456-01", "id": self.q["id"], "ok": ok}]}
 
-    def test_markdown_is_stripped_and_length_capped(self):
-        Fake.reply = "**Bien joué** " + "mot " * 400
-        code, r = self.post("/quiz/verdict", {"items": [{"topic": "abc123def456-01", "id": self.q["id"], "ok": True}]})
-        self.assertEqual(code, 200); self.assertNotIn("*", r["text"]); self.assertLessEqual(len(r["text"]), 900)
+    def test_a_sentence_that_passes_the_gate_follows_the_code_written_score(self):
+        Fake.reply = " Revoir l'impact de Chicxulub (Crises et météorites, p. 44) ."
+        code, r = self.post("/quiz/verdict", self.ITEM())
+        self.assertEqual(code, 200)
+        self.assertEqual(r["text"], "0 bonne réponse sur 1. Revoir l'impact de Chicxulub (Crises et météorites, p. 44).")
+        body = Fake.last_body
+        self.assertEqual((body["temperature"], body["stop"]), (0, ["\n"]))
+        self.assertTrue(body["prompt"].endswith("Ratées : " + LINES[1][:70] + " (Crises et météorites, p. 44).\nBilan :"), body["prompt"][-200:])
 
-    def test_unusable_or_echoed_reply_gives_the_plain_bilan(self):
-        item = {"topic": "abc123def456-01", "id": self.q["id"], "ok": False}
-        for reply in ("ok", "L'étudiant vient de finir une série de questions de révision. Résultat : 0 bonnes réponses sur 1."):
+    def test_a_sentence_with_a_number_or_a_word_the_questions_do_not_have_is_refused(self):
+        for reply in ("Revoir les tests du χ² (p. 30).", "Revoir l'impact de Chicxulub (Crises et météorites, p. 43).",
+                      "Revoir l'impact de Chicxulub et la photosynthèse des cyanobactéries.", "Résultat : 2 réponses justes sur 5.", "ok"):
             with self.subTest(reply):
                 Fake.reply = reply
-                code, r = self.post("/quiz/verdict", {"items": [item]})
+                code, r = self.post("/quiz/verdict", self.ITEM())
                 self.assertEqual(code, 200)
-                self.assertNotIn("étudiant", r["text"]); self.assertIn("0 bonne réponse sur 1", r["text"])
-                self.assertIn("À relire : Crises et météorites", r["text"])
+                self.assertIn("0 bonne réponse sur 1. À relire : Crises et météorites (1 ratée sur 1 ; p. 44", r["text"])
+
+    def test_model_down_gives_the_code_written_bilan(self):
+        Fake.reply = None
+        code, r = self.post("/quiz/verdict", self.ITEM())
+        self.assertEqual(code, 200); self.assertIn("À relire : Crises et météorites", r["text"])
+
+    def test_all_right_needs_no_model(self):
+        Fake.reply = "Revoir tout."; before = Fake.calls
+        code, r = self.post("/quiz/verdict", self.ITEM(True))
+        self.assertEqual((code, r["text"]), (200, "1 bonne réponse sur 1. Toutes les réponses sont justes.")); self.assertEqual(Fake.calls, before)
+
+    def test_gate_rules(self):
+        facts = [("loi exponentielle", "Lois continues", [40]), ("degrés de liberté", "Tests du χ²", [30, 31])]
+        ok = lambda s: A.bilan_ok(s, facts)
+        self.assertTrue(ok("Revoir degrés de liberté (Tests du χ², p. 30-31), puis loi exponentielle (Lois continues, p. 40)."))
+        self.assertFalse(ok("Revoir loi exponentielle (p. 40) ; revoir loi exponentielle (p. 40)."))      # repeats itself
+        self.assertFalse(ok("Revoir loi exponentielle (Lois continues, p. 40."))                         # unbalanced
+        self.assertFalse(ok("Revoir loi exponentielle (p. 41)."))                                        # a page nobody missed
+        self.assertFalse(ok("Revoir la loi de Cauchy (p. 40)."))                                         # a notion nobody missed
+        self.assertFalse(ok("Revoir tout (p. 40)."))                                                     # no missed notion named
 
     def test_bad_requests(self):
         self.assertEqual(self.post("/quiz/verdict", {"items": []})[0], 400)
@@ -882,9 +903,9 @@ class Runtime(Base):
         self.assertIn("1 bonne réponse sur 3. À relire : Crises et météorites (2 ratées sur 2 ; p. 43, 44 ; notions : astroblème)", text)
         self.assertLess(text.index("Crises"), text.index("Autre fiche"))
 
-    def test_bilan_is_instant_and_never_calls_the_model_unless_asked(self):
+    def test_bilan_never_calls_the_model_when_switched_off(self):
         q = A.validate(good(), self.topic); self.store.add(self.topic, [q])
-        Fake.reply = "Un paragraphe écrit par le modèle, assez long pour être gardé tel quel par le serveur."
+        Fake.reply = "Revoir quelque chose."
         before = getattr(Fake, "last_body", None)
         self.app.model_bilan = False
         try:

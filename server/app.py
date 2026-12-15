@@ -816,20 +816,24 @@ class Generator:
         kinds = TYPES.get(n) or [("single", "single", "multiple", "input")[i % 4] for i in range(n)]
         return ", ".join(f"{kinds.count(k)} {k}" for k in ("single", "multiple", "input") if k in kinds)
 
-    def verdict(self, right, total, missed, topics):
-        if not self.verdict_slot.acquire(timeout=5):
+    def bilan_line(self, right, total, facts):
+        """One sentence of advice from the small local model (Baguettotron on tnp), by few-shot completion: it is a 321M-parameter
+        model that copies an instruction back instead of following it, but continues a pattern. `facts`: [(label, fiche, pages)]
+        of the questions missed. Raises Upstream when the model is unreachable; the caller checks what comes back."""
+        if not self.verdict_slot.acquire(timeout=2):
             raise Busy(MSG_BUSY)
         try:
-            raw = self.call([{"role": "system", "content": VERDICT_SYSTEM},
-                             {"role": "user", "content": VERDICT_USER.format(
-                                 right=right, total=total, topics=", ".join(topics) or "—",
-                                 missed="\n".join(missed) or "(aucune : tout était juste)")}], plain=True)
+            body = json.dumps({"model": self.model, "prompt": bilan_prompt(right, total, facts), "temperature": 0,
+                               "max_tokens": 90, "stop": ["\n"]}).encode()
+            req = urllib.request.Request(self.url + "/v1/completions", body, {"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=BILAN_TIMEOUT) as r:
+                    return " ".join(str(json.load(r)["choices"][0]["text"]).split())
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, IndexError) as e:
+                print(f"bilan model unreachable: {type(e).__name__}", file=sys.stderr, flush=True)
+                raise Upstream(MSG_MODEL_DOWN)
         finally:
             self.verdict_slot.release()
-        text = " ".join(raw.replace("*", "").replace("#", "").split())
-        if len(text) < 40:
-            raise Upstream(MSG_BAD_OUTPUT)
-        return text[:900]
 
     def questions(self, topic, n, avoid, variant=None, level=DEFAULT_LEVEL):
         return list(self.stream(topic, n, avoid, variant, level))  # tests and the A/B harness
@@ -1015,9 +1019,9 @@ class OpenRouterGenerator(Generator):
         order = ", ".join(kinds[i % len(kinds)] for i in range(n))
         return f"types dans cet ordre exact : {order}; input est une réponse libre, pas un QCM"
 
-    def verdict(self, *args):
+    def bilan_line(self, *args):
         # Student outcomes never go to OpenRouter.
-        return self.local.verdict(*args)
+        return self.local.bilan_line(*args)
 
     def call_stream(self, messages, schema=None, temp=None):
         # Different providers support different JSON Schema dialects. Request a
@@ -1104,22 +1108,57 @@ def json_items(pieces, key: str):
         raise Upstream(MSG_BAD_OUTPUT)
 
 
-VERDICT_SYSTEM = ("Rédige un bilan factuel en français. Style impersonnel, sans tutoiement ni vouvoiement, "
-                  "sans encouragement, sans markdown, sans liste ni titre.")
-VERDICT_USER = """L'étudiant vient de finir une série de questions de révision.
-Résultat : {right} bonnes réponses sur {total}.
-Questions ratées (avec la phrase du cours qui donne la réponse) :
-{missed}
-Sujets travaillés : {topics}
+BILAN_TIMEOUT = 4
+BILAN_SHOTS = """Résultat : 2 réponses justes sur 3.
+Ratées : transversion (Chimie de l'ADN, p. 18).
+Bilan : Revoir transversion (Chimie de l'ADN, p. 18) ; le reste est acquis.
 
-Indique en 2 ou 3 phrases courtes les notions à revoir et les pages lorsqu'elles sont indiquées. \
-N'invente rien qui ne figure pas dans les extraits. Pas de liste, pas de titre."""
+Résultat : 1 réponse juste sur 4.
+Ratées : degrés de liberté (Tests du χ², p. 30) ; effectifs théoriques (Tests du χ², p. 31) ; loi exponentielle (Lois continues, p. 40).
+Bilan : Revoir en priorité degrés de liberté et effectifs théoriques (Tests du χ², p. 30-31), puis loi exponentielle (Lois continues, p. 40).
 
-def echoes(text: str, source: str, run: int = 8) -> bool:
-    """True if `text` repeats `run` consecutive words of `source`: an echo, not a summary."""
-    a, b = words(text).split(), words(source).split()
-    grams = {tuple(b[i:i + run]) for i in range(len(b) - run + 1)}
-    return any(tuple(a[i:i + run]) in grams for i in range(len(a) - run + 1))
+Résultat : 3 réponses justes sur 5.
+Ratées : opéron lactose (Régulation des gènes, p. 8) ; ARN polymérase (Régulation des gènes, p. 5).
+Bilan : Revoir ARN polymérase (Régulation des gènes, p. 5) puis opéron lactose (Régulation des gènes, p. 8).
+
+Résultat : 0 réponse juste sur 2.
+Ratées : vecteur lentiviral (Vecteurs viraux, p. 22) ; pseudotypage (Vecteurs viraux, p. 24).
+Bilan : Revoir vecteur lentiviral et pseudotypage (Vecteurs viraux, p. 22-24).
+
+Résultat : 4 réponses justes sur 6.
+Ratées : fonction apply (Introduction à R, p. 14) ; data frame (Introduction à R, p. 9).
+Bilan : Revoir data frame (Introduction à R, p. 9) puis fonction apply (Introduction à R, p. 14).
+
+"""
+BILAN_VOCAB = set("revoir revoi priorite prior puis reste acquis fiche notion notions reprendre reprend relire definition "
+                  "suite suivante passer".split())
+
+
+def bilan_facts_line(f):
+    label, title, pages = f
+    return f"{label} ({title}{', p. ' + ', '.join(map(str, sorted(pages))) if pages else ''})"
+
+
+def bilan_prompt(right: int, total: int, facts: list) -> str:
+    s = "s" if right > 1 else ""
+    return BILAN_SHOTS + f"Résultat : {right} réponse{s} juste{s} sur {total}.\nRatées : " + " ; ".join(map(bilan_facts_line, facts)) + ".\nBilan :"
+
+
+def bilan_ok(text: str, facts: list) -> bool:
+    """A sentence from the small model is kept only if it says nothing the missed questions do not say: every digit string is
+    a page or a number of the facts, every content word comes from them (or is one of a few words of advice), nothing repeats.
+    The numbers and names of a bilan are the student's, not the model's."""
+    if not 15 <= len(text) <= 260 or text.count("(") != text.count(")"):
+        return False
+    given = " ".join(bilan_facts_line(f) for f in facts)
+    if not set(re.findall(r"\d+", text)) <= set(re.findall(r"\d+", given)):
+        return False
+    known = stems(given) | {w[:6] for w in BILAN_VOCAB}
+    if not {w[:6] for w in words(text).split() if len(w) >= 5} <= known:
+        return False
+    toks = words(text).split()
+    grams = [tuple(toks[i:i + 3]) for i in range(len(toks) - 2)]
+    return len(grams) == len(set(grams)) and any(stems(f[0]) & stems(text) for f in facts)
 
 
 STOP = set("quel quelle quels quelles sont dans avec pour comment pourquoi lors entre leur leurs cette ces elle elles "
@@ -1146,10 +1185,14 @@ def same_question(a: dict, b: dict) -> bool:
     return small <= (y if small is x else x) or (len(x & y) / len(small) >= 0.75 and bool(answer_of(a) & answer_of(b)))
 
 
+def bilan_head(right: int, total: int) -> str:
+    return f"{right} bonne{'s' if right > 1 else ''} réponse{'s' if right > 1 else ''} sur {total}."
+
+
 def plain_bilan(right: int, total: int, reread: dict, detail: dict | None = None) -> str:
     """The bilan without a model: the score, then what to reread, worst fiche first, with how many were missed, the
     notions the missed questions were about, and pages."""
-    head = f"{right} bonne{'s' if right > 1 else ''} réponse{'s' if right > 1 else ''} sur {total}."
+    head = bilan_head(right, total)
     if not reread:
         return head + " Toutes les réponses sont justes."
     detail = detail or {}
@@ -1556,7 +1599,7 @@ class App:
         items = [x for x in req["items"][:30] if isinstance(x, dict)]
         if not items:
             raise ValueError("no items")
-        missed, topics, right, reread, detail = [], [], 0, {}, {}
+        facts, topics, right, reread, detail = [], [], 0, {}, {}
         for x in items:
             t, q = self.find(x.get("topic"), x.get("id"))
             if t["title"] not in topics:
@@ -1572,21 +1615,20 @@ class App:
                 d["notions"].append(n)
             ev = q["evidence"]
             page = f", p.{ev['page']}" if ev.get("page") is not None else ""
-            missed.append(f"- {q['prompt'][:200]} → cours ({t['title']}{page}) : « {ev['quote'][:240]} »")
+            facts.append((n or ev["quote"][:70], t["title"], [ev["page"]] if ev.get("page") is not None else []))
             pages = reread.setdefault(t["title"], [])
             if ev.get("page") is not None and ev["page"] not in pages:
                 pages.append(ev["page"])
-        text = None
-        if self.model_bilan:        # off in production: the small local model's paragraph was thrown away every time seen
+        text = plain_bilan(right, len(items), reread, detail)
+        if self.model_bilan and reread:
             try:
-                said = self.gen.verdict(right, len(items), missed, topics)
-                if echoes(said, VERDICT_USER.split("{")[0], run=6):
-                    raise Upstream(MSG_BAD_OUTPUT)          # a small model copied its instructions back
-                text = said
+                line = self.gen.bilan_line(right, len(items), facts[:5])
+                if bilan_ok(line, facts[:5]):
+                    text = bilan_head(right, len(items)) + " " + line.rstrip(" .") + "."
+                else:
+                    print(f"bilan: model sentence refused: {line[:120]!r}", file=sys.stderr, flush=True)
             except (Upstream, Busy) as e:
                 print(f"bilan written without the model: {e}", file=sys.stderr, flush=True)
-        if text is None:
-            text = plain_bilan(right, len(items), reread, detail)
         return {"text": text}
 
     def questions(self, req):

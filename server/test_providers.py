@@ -35,8 +35,8 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(payload['provider']['max_price'], {'prompt': 0, 'completion': 0, 'request': 0})
         self.assertTrue(payload['provider']['require_parameters'])
         self.assertEqual(payload['reasoning'], {'max_tokens': 1024, 'exclude': True})
-        gen.verdict(1, 2, ['student outcome'], ['course'])
-        local.verdict.assert_called_once_with(1, 2, ['student outcome'], ['course'])
+        gen.bilan_line(1, 2, [('student outcome', 'course', [3])])
+        local.bilan_line.assert_called_once_with(1, 2, [('student outcome', 'course', [3])])
         gen.opener.open.assert_called_once()
 
     def test_no_reasoning_retry_before_text_only(self):
