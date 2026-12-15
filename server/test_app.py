@@ -961,6 +961,57 @@ class Angles(Base):
         self.assertEqual(code, 200); self.assertEqual([q["id"] for q in r["questions"]], [b["id"]])
 
 
+class WholeCourse(Base):
+    """Random questions across every fiche of a course, from the cache."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        (Path(cls.tmp.name) / "t" / "b.md").write_text(TOPIC.replace("abc123def456-01", "abc123def456-02").replace("Crises et météorites", "Autres crises"))
+        cls.topic2 = cls.app.topics.all()["abc123def456-02"]
+
+    def q(self, topic, prompt, line, **extra):
+        return A.validate(good(prompt=prompt, evidence=on(line), **extra), topic)
+
+    def fill(self):
+        self.store.add(self.topic, [self.q(self.topic, "Quel diamètre de cratère donne des extinctions majeures ?", 0),
+                                    self.q(self.topic, "Quel cratère marque la limite entre Crétacé et Paléogène ?", 1, options=["Chicxulub", "Vredefort", "Sudbury"], correct=[0])])
+        self.store.add(self.topic2, [self.q(self.topic2, "Quel élément chimique signe l'origine extraterrestre d'un impact ?", 2, options=["L'iridium", "Le fer", "Le carbone"], correct=[0]),
+                                     self.q(self.topic2, "Quel processus biologique est bloqué par les poussières d'un impact ?", 3, options=["La photosynthèse", "La respiration", "La digestion"], correct=[0])])
+
+    def test_a_series_takes_one_question_per_fiche_and_names_the_fiche_of_each(self):
+        self.fill()
+        for _ in range(5):                      # random order, the property holds every time
+            code, r = self.post("/quiz/questions", {"course": "s5-bio", "n": 2, "seen": []})
+            self.assertEqual(code, 200)
+            self.assertEqual(len(r["questions"]), 2)
+            self.assertEqual({q["topic"] for q in r["questions"]}, {"abc123def456-01", "abc123def456-02"})
+        self.assertGreaterEqual(r["pool"], 4)
+
+    def test_seen_questions_are_not_asked_again_and_the_series_ends_when_the_pool_does(self):
+        self.fill()
+        ids = [q["id"] for t in (self.topic, self.topic2) for q in self.store.pool(t)]
+        code, r = self.post("/quiz/questions", {"course": "s5-bio", "n": 8, "seen": ids[:3]})
+        got = [q["id"] for q in r["questions"]]
+        self.assertEqual(code, 200); self.assertTrue(got); self.assertFalse(set(got) & set(ids[:3])); self.assertLessEqual(set(got), set(ids))
+        code, r = self.post("/quiz/questions", {"course": "s5-bio", "n": 8, "seen": ids})
+        self.assertEqual(code, 404); self.assertIn("pour cette classe", r["error"])
+
+    def test_unknown_course_and_bad_level(self):
+        self.assertEqual(self.post("/quiz/questions", {"course": "nope", "n": 2})[0], 404)
+        self.assertEqual(self.post("/quiz/questions", {"course": "s5-bio", "n": 2, "difficulty": "x"})[0], 400)
+
+    def test_a_missed_notion_comes_back_first_across_fiches(self):
+        a = self.q(self.topic, "Pourquoi un très grand cratère cause-t-il des extinctions ?", 4, angle="why", notion="extinctions par impact")
+        b = self.q(self.topic2, "Quel diamètre de cratère donne des extinctions majeures ?", 0, angle="def", notion="extinctions par impact")
+        c = self.q(self.topic2, "Quel cratère marque la limite entre Crétacé et Paléogène ?", 1, angle="def", notion="limite K-Pg", options=["Chicxulub", "Vredefort", "Sudbury"], correct=[0])
+        self.store.add(self.topic, [a]); self.store.add(self.topic2, [b, c])
+        d = self.q(self.topic, "Quel élément chimique est enrichi dans la couche limite ?", 2, angle="def", notion="limite K-Pg", options=["L'iridium", "Le fer", "Le carbone"], correct=[0])
+        self.store.add(self.topic, [d])
+        code, r = self.post("/quiz/questions", {"course": "s5-bio", "n": 1, "seen": [b["id"]], "revisit": [b["id"]]})
+        self.assertEqual([q["id"] for q in r["questions"]], [a["id"]])            # same notion, another angle, though another fiche
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -23,7 +23,7 @@ Config (env): QUIZ_TOPICS, QUIZ_DB, QUIZ_AI_URL (default USI_AI_URL), QUIZ_MODEL
   QUIZ_EMBED_MODEL (+ QUIZ_EMBED_URL, QUIZ_EMBED_OK, QUIZ_EMBED_CLOSE): embedding model for grading free-text answers;
   without it free-text answers are graded by text match only.
 """
-import gzip, hashlib, ipaddress, json, math, os, random, re, sqlite3, sys, threading, time, unicodedata, urllib.request, urllib.error
+import functools, gzip, hashlib, ipaddress, json, math, os, random, re, sqlite3, sys, threading, time, unicodedata, urllib.request, urllib.error
 from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -349,25 +349,32 @@ def notion_key(q: dict) -> str:
 
 def pick_series(pool, seen, n, revisit=()):
     """The n questions of a series, greedily: first the notions the student just missed (under another angle than the one
-    missed), then notions not yet in the series, then angles not yet in it, then the order of the cache. Never two questions
+    missed), then fiches not yet in the series (when the pool spans several), then notions not yet in it, then angles not yet in it, then the
+    order of the pool. Never two questions
     on the same line under the same angle, nor two that ask the same thing."""
     revisit = set(revisit)
     missed = [q for q in pool if q["id"] in revisit]
     want = {notion_key(q): {x.get("angle") for x in missed if notion_key(x) == notion_key(q)} for q in missed}
     left = [q for q in pool if q["id"] not in seen]
     chosen, keys = [], set()
-    by_notion, by_angle = {}, {}
+    by_notion, by_angle, by_topic = {}, {}, {}
     while left and len(chosen) < n:
         def rank(iq):
             i, q = iq
             nk, an = notion_key(q), q.get("angle")
-            return (0 if nk in want and an not in want[nk] else 1 if nk in want else 2, by_notion.get(nk, 0), by_angle.get(an, 0), i)
-        ok = [(i, q) for i, q in enumerate(left) if line_key(q) not in keys and not any(same_question(q, c) for c in chosen)]
-        if not ok:
+            return (0 if nk in want and an not in want[nk] else 1 if nk in want else 2, by_topic.get(q.get("topic"), 0),
+                    by_notion.get(nk, 0), by_angle.get(an, 0), i)
+        q = None
+        for _, cand in sorted(((rank(iq), iq[1]) for iq in enumerate(left)), key=lambda x: x[0]):
+            # the cheap test first, the word-by-word one only for the few best candidates
+            if line_key(cand) not in keys and not any(same_question(cand, c) for c in chosen):
+                q = cand
+                break
+        if q is None:
             break
-        i, q = min(ok, key=rank)
         chosen.append(q); keys.add(line_key(q))
         by_notion[notion_key(q)] = by_notion.get(notion_key(q), 0) + 1
+        by_topic[q.get("topic")] = by_topic.get(q.get("topic"), 0) + 1
         by_angle[q.get("angle")] = by_angle.get(q.get("angle"), 0) + 1
         left = [x for x in left if x["id"] != q["id"]]
     return chosen
@@ -699,6 +706,19 @@ class Store:
             rows = self.db.execute("SELECT json FROM q WHERE topic=? AND sha=? AND ver=? ORDER BY ts LIMIT ?",
                                    (topic["id"], topic["sha"], f"{PROMPT_VERSION}:{level}", MAX_POOL)).fetchall()
         return [json.loads(r[0]) for r in rows]
+
+    def pool_many(self, topics, level=DEFAULT_LEVEL):
+        """The cached questions of several fiches at once, as (topic id, question): one query, only rows of the fiche's current text."""
+        sha = {t["id"]: t["sha"] for t in topics}
+        ver = f"{PROMPT_VERSION}:{level}"
+        with self.lock:
+            rows = self.db.execute("SELECT topic, sha, json FROM q WHERE ver=? ORDER BY ts", (ver,)).fetchall()
+        kept, count = [], {}
+        for tid, h, js in rows:
+            if sha.get(tid) == h and count.get(tid, 0) < MAX_POOL:
+                count[tid] = count.get(tid, 0) + 1
+                kept.append((tid, json.loads(js)))
+        return kept
 
     def get(self, topic, qid):
         with self.lock:
@@ -1215,9 +1235,10 @@ STOP = set("quel quelle quels quelles sont dans avec pour comment pourquoi lors 
            "permettent caracterise definit definition".split())
 
 
-def stems(prompt: str) -> set:
+@functools.lru_cache(maxsize=50000)
+def stems(prompt: str) -> frozenset:
     """Content words of a question, cut to 6 letters so that désaminée and désamination meet."""
-    return {w[:6] for w in words(prompt).split() if len(w) >= 4 and w not in STOP}
+    return frozenset(w[:6] for w in words(prompt).split() if len(w) >= 4 and w not in STOP)
 
 
 def answer_of(q: dict) -> set:
@@ -1680,9 +1701,37 @@ class App:
                 print(f"bilan written without the model: {e}", file=sys.stderr, flush=True)
         return {"text": text}
 
+    def course_questions(self, req):
+        """A series drawn at random from every fiche of a course, from the cache only (nothing is generated for it): one question
+        per fiche as long as there are fiches left, notions and angles varied, the notions just missed brought back first.
+        Each question carries its fiche id (`topic`) so that grading, the bilan and the saved cards work as for one fiche."""
+        cid = str(req.get("course"))
+        ts = [t for t in self.topics.all().values() if t["course"] == cid]
+        if not ts:
+            raise NotFound(MSG_UNKNOWN_COURSE)
+        n = max(1, min(int(req.get("n", 5)), MAX_N))
+        level = req.get("difficulty") or DEFAULT_LEVEL
+        if level not in LEVELS:
+            raise ValueError("difficulty")
+        seen = {x for x in (req.get("seen") or [])[:4000] if isinstance(x, str)}
+        revisit = {x for x in (req.get("revisit") or [])[:20] if isinstance(x, str)}
+        title = {t["id"]: t["title"] for t in ts}
+        pool = [dict(q, topic=tid, fiche=title[tid]) for tid, q in self.store.pool_many(ts, level)]
+        anchors = [q for q in pool if q["id"] in revisit]
+        fresh = [q for q in pool if q["id"] not in seen]
+        random.shuffle(fresh)
+        chosen = pick_series(anchors + fresh[:300], seen, n, revisit)       # 300 candidates are plenty for 8 questions
+        if not chosen:
+            raise NotFound(MSG_NO_COURSE_QUESTION)
+        for q in chosen:
+            yield {"question": q}
+        yield {"done": True, "pool": len(pool)}
+
     def questions(self, req):
         if not isinstance(req, dict):
             raise ValueError("body must be an object")
+        if req.get("course") and not req.get("topic"):
+            return self.course_questions(req)
         t = self.topics.all().get(str(req.get("topic")))
         if not t:
             raise NotFound(MSG_UNKNOWN_TOPIC)
@@ -1722,6 +1771,8 @@ class App:
 
 
 MSG_UNKNOWN_TOPIC = "Sujet inconnu."
+MSG_UNKNOWN_COURSE = "Classe inconnue."
+MSG_NO_COURSE_QUESTION = "Aucune question disponible pour cette classe pour le moment : ouvrez un sujet pour en générer."
 MSG_BAD_REQUEST = "Requête invalide."
 MSG_NOT_FOUND = "Page introuvable."
 MSG_TOO_BIG = "Requête trop volumineuse."

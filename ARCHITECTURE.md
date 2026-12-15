@@ -206,3 +206,15 @@ and Bactériologie, and the vaccine part, are covered by `pipeline/manual.py` fr
 - Manuel de révision.pdf`), which is AI-written and unreviewed. Those fiches carry `origin:` in their front matter and
 "Manuel de révision (brouillon non relu)" as their source. The references the manual cites were checked to exist (Crossref);
 their content could mostly not be read by the checker, so a claim of the manual is not thereby confirmed.
+
+## Random questions on a whole class
+
+`POST /quiz/questions {"course": "<course id>", "n": 5, "seen": [...], "revisit": [...]}` draws a series from the questions already cached
+for every fiche of the course; it generates nothing (a fiche without cache contributes nothing until someone opens it). `pick_series`
+takes, in order: the notions the student just missed, under another angle than the one missed; fiches not yet in the series;
+notions not yet in it; angles not yet in it. Over 300 shuffled candidates, a series costs 35-57 ms on the three priority courses
+(`pick_series` on the merged cache of 3 683 questions, python3.14, Mac x86_64); the first version re-tokenised every candidate
+and took 474 ms, `stems` is now cached and the word-by-word duplicate test runs only for the best-ranked candidates.
+Each streamed question carries `topic` (its fiche id) and `fiche` (its title), so grading, the bilan and the saved cards are unchanged.
+The home page has a "Questions au hasard sur toute la classe" button in every course (`#/c/<course>/<title>`).
+

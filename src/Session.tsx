@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import * as api from "./api"
-import { amend, due, getPrefs, missedIds, record, seenIds, setLast } from "./store"
+import { amend, due, getPrefs, missedIds, missedIdsOf, record, seenIds, seenIdsOf, setLast } from "./store"
 import { Figure, Rich } from "./rich"
 import type { Question } from "./types"
 
@@ -36,11 +36,12 @@ function feedback(q: Question, v: Verdict) {
   return "Réponse incorrecte"
 }
 
-type Props = { mode: { topic: string; title: string } | "review"; onExit: () => void; onFiche: (id: string) => void }
+type Props = { mode: { topic: string; title: string } | { course: string; title: string } | "review"; onExit: () => void; onFiche: (id: string) => void }
 type Answered = { q: Question; ok: boolean }
 
 export function Session({ mode, onExit, onFiche }: Props) {
-  const topic = mode === "review" ? null : mode.topic
+  const topic = mode !== "review" && "topic" in mode ? mode.topic : null
+  const course = mode !== "review" && "course" in mode ? mode.course : null
   const [queue, setQueue] = useState<Question[]>([])
   const [i, setI] = useState(0)
   const [picked, setPicked] = useState<number[]>([])
@@ -78,6 +79,19 @@ export function Session({ mode, onExit, onFiche }: Props) {
           setQueue((old) => [...old, q])
           setLoading(false) // the first one is enough to start
         }, ctl.signal)
+      } else if (course) {
+        // a whole class: the server draws from the questions it already holds, one fiche after another
+        const { n, level } = getPrefs()
+        setPlanned(n); setMore(true)
+        const ids = ((await api.topics()).find((c) => c.id === course)?.topics ?? []).map((x) => x.id)
+        await api.questions({ course, seen: seenIdsOf(ids), n, difficulty: level, revisit: missedIdsOf(ids) }, (q) => {
+          if (ctl.signal.aborted) return
+          got += 1
+          topicOf.current[q.id] = q.topic ?? ""
+          if (q.type === "input" && got === 1) api.warm()
+          setQueue((old) => [...old, q])
+          setLoading(false)
+        }, ctl.signal)
       } else {
         const cs = due().slice(0, 15)
         cs.forEach((c) => (topicOf.current[c.q.id] = c.topic))
@@ -92,12 +106,12 @@ export function Session({ mode, onExit, onFiche }: Props) {
     } finally {
       if (!ctl.signal.aborted) { setLoading(false); setMore(false) }
     }
-  }, [topic])
+  }, [topic, course])
 
   useEffect(() => { void load(); return () => stream.current?.abort() }, [load])
   // the student answered everything that had arrived, and nothing else is coming: show the score
   useEffect(() => { if (!more && !loading && queue.length > 0 && i >= queue.length) setBatchEnd(true) }, [more, loading, queue.length, i])
-  useEffect(() => { if (mode !== "review") setLast(mode.topic, mode.title) }, [mode])
+  useEffect(() => { if (mode !== "review" && "topic" in mode) setLast(mode.topic, mode.title) }, [mode])
 
   const q = queue[i] as Question | undefined
   const multi = q?.type === "multiple"
@@ -192,7 +206,7 @@ export function Session({ mode, onExit, onFiche }: Props) {
       {loading && (
         <div className="loading" role="status">
           <div className="spinner" />
-          <p>{topic ? "Génération des questions…" : "Chargement…"}</p>
+          <p>{topic ? "Génération des questions…" : course ? "Tirage des questions…" : "Chargement…"}</p>
         </div>
       )}
 
@@ -200,7 +214,7 @@ export function Session({ mode, onExit, onFiche }: Props) {
         <div className="error" role="alert">
           <p>{error}</p>
           <div className="row">
-            {topic && <button onClick={() => void load()}>Réessayer</button>}
+            {(topic || course) && <button onClick={() => void load()}>Réessayer</button>}
             <button className="ghost" onClick={onExit}>Retour aux sujets</button>
           </div>
         </div>
@@ -223,7 +237,7 @@ export function Session({ mode, onExit, onFiche }: Props) {
             </div>
           )}
           <div className="row">
-            {topic && <button className="primary" onClick={() => void load()}>{getPrefs().n} nouvelles questions</button>}
+            {(topic || course) && <button className="primary" onClick={() => void load()}>{getPrefs().n} nouvelles questions</button>}
             {topic && <button onClick={() => onFiche(topic)}>Relire la fiche</button>}
             <button className="ghost" onClick={onExit}>Retour aux sujets</button>
           </div>
@@ -248,7 +262,7 @@ export function Session({ mode, onExit, onFiche }: Props) {
               {q.context.map((x, k) => <p key={k}><Rich text={x} /></p>)}
             </blockquote>
           )}
-          {q.angle && <p className="angle">{ANGLE_LABEL[q.angle]}{q.notion ? ` · ${q.notion}` : ""}</p>}
+          {(q.angle || q.fiche) && <p className="angle">{[q.angle ? ANGLE_LABEL[q.angle] : "", q.notion ?? "", q.fiche ?? ""].filter(Boolean).join(" · ")}</p>}
           <h3 className="prompt" id="prompt" tabIndex={-1} ref={promptRef}><Rich text={q.prompt} /></h3>
           {q.figure && <Figure svg={q.figure} />}
 

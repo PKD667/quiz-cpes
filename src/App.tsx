@@ -5,7 +5,7 @@ import { Doc } from "./rich"
 import { getLast, saveFailed, topicStats, totals, getPrefs, setPrefs, type Prefs } from "./store"
 import type { Course, Fiche, TopicInfo } from "./types"
 
-type View = { k: "home" } | { k: "quiz"; topic: string; title: string } | { k: "review" } | { k: "fiche"; id: string }
+type View = { k: "home" } | { k: "quiz"; topic: string; title: string } | { k: "course"; id: string; title: string } | { k: "review" } | { k: "fiche"; id: string }
 
 class Boundary extends Component<{ children: ReactNode }, { failed: boolean }> {
   state = { failed: false }
@@ -114,6 +114,11 @@ function Home({ go }: { go: (v: View) => void }) {
               <span className="name">{name}</span>
               <small>{started}/{c.topics.length} commencé{started > 1 ? "s" : ""}</small>
             </summary>
+            <div className="course-actions">
+              <button className="primary" onClick={() => go({ k: "course", id: c.id, title: `Toute la classe : ${name}` })}>
+                Questions au hasard sur toute la classe
+              </button>
+            </div>
             <ul>{c.topics.map((x) => <TopicRow key={x.id} x={x} go={go} />)}</ul>
           </details>
         )
@@ -147,12 +152,14 @@ const parse = (h: string): View => {
   const parts = h.replace(/^#/, "").split("/") // ["", "t", id, title]
   const k = parts[1], a = dec(parts[2] ?? ""), title = dec(parts[3] ?? "")
   if (k === "t" && a) return { k: "quiz", topic: a, title: title ?? "Entraînement" }
+  if (k === "c" && a) return { k: "course", id: a, title: title ?? "Toute la classe" }
   if (k === "review") return { k: "review" }
   if (k === "fiche" && a) return { k: "fiche", id: a }
   return { k: "home" }
 }
 const hash = (v: View) =>
   v.k === "quiz" ? `#/t/${encodeURIComponent(v.topic)}/${encodeURIComponent(v.title)}`
+  : v.k === "course" ? `#/c/${encodeURIComponent(v.id)}/${encodeURIComponent(v.title)}`
   : v.k === "review" ? "#/review" : v.k === "fiche" ? `#/fiche/${encodeURIComponent(v.id)}` : "#/"
 
 export default function App() {
@@ -171,6 +178,7 @@ export default function App() {
         <Boundary key={hash(view)}>
           {view.k === "home" && <Home go={go} />}
           {view.k === "quiz" && <Session key={view.topic} mode={{ topic: view.topic, title: view.title }} onExit={home} onFiche={(id) => go({ k: "fiche", id })} />}
+          {view.k === "course" && <Session key={`c:${view.id}`} mode={{ course: view.id, title: view.title }} onExit={home} onFiche={(id) => go({ k: "fiche", id })} />}
           {view.k === "review" && <Session mode="review" onExit={home} onFiche={(id) => go({ k: "fiche", id })} />}
           {view.k === "fiche" && <FicheView id={view.id} home={home} quiz={(f) => go({ k: "quiz", topic: f.id, title: f.title })} />}
         </Boundary>

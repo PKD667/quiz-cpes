@@ -13,6 +13,8 @@ export type Question = {
   figure?: string
   checked?: string
   notion?: string
+  fiche?: string                  // its title
+  topic?: string                  // the fiche a question comes from (set by the server for a whole-course series)
   angle?: "def" | "why" | "app" | "dis" | "lim" | "int"   // how the notion is questioned; absent on old recall questions
 }
 

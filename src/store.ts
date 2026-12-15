@@ -60,6 +60,8 @@ export function amend(q: Question, topic: string, now = Date.now()) {
 
 export const cards = () => Object.values(load())
 export const seenIds = (topic: string) => cards().filter((c) => c.topic === topic).map((c) => c.q.id)
+export const seenIdsOf = (topics: string[]) => cards().filter((c) => topics.includes(c.topic)).map((c) => c.q.id).slice(-4000)
+export const missedIdsOf = (topics: string[]) => cards().filter((c) => topics.includes(c.topic) && c.box === 1 && c.seen > 0).map((c) => c.q.id).slice(0, 10)
 // Saved cards are replayed only if they passed the server's current checks (its PROMPT_VERSION).
 const CHECKS = "8"
 export const due = (now = Date.now()) => cards().filter((c) => c.q.checked === CHECKS && c.due <= now).sort((a, b) => a.due - b.due)
