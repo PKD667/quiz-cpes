@@ -320,6 +320,8 @@ def cmd_write(a):
                     raise ValueError("notion or angle")
                 S.snap_quote(q, t["body"])
                 out = S.validate(q, t)
+                if bad_q := quality_problem(out):
+                    raise ValueError(bad_q)
                 out["id"] = __import__("hashlib").sha256((t["sha"] + S.norm(out["prompt"])).encode()).hexdigest()[:12]
                 kept.append(dict(q=out, notion=k, angle=g, asked=(k, g) in reqs, writer=m))
             except (ValueError, TypeError, KeyError, AttributeError) as e:
@@ -398,6 +400,34 @@ def cmd_review(a):
         list(ex.map(one, jobs))
 
 
+FRAMES = [r"dans cette situation biologique", r"^Pour distinguer «", r"^Dans la notion «", r"quelle proposition en donne le sens",
+          r"^Quel mécanisme explique le rôle de «", r"quelle propriété faut-il retenir", r"^Quel rôle joue « ?[^»]+ ?» ?\?$"]
+OPEN = re.compile(r"\b(Décrivez|Expliquez|Classez|Justifiez|Définissez|Reliez|Comparez|Commentez|Discutez|Analysez|Détaillez|Résumez)\b")
+
+
+def quality_problem(q):
+    """What validate() cannot see: a question that is a frame with the notion's name pasted in, an essay question in a closed
+    format, a free-text answer nobody could type, or options cut out of a sentence. Returns the reason, or None."""
+    prompt = q["prompt"]
+    if any(re.search(f, prompt) for f in FRAMES):
+        return "templated prompt: write the question about the case or the mechanism itself, not a frame around the notion's name"
+    if OPEN.search(prompt):
+        return "asks to describe/explain/classify: a closed question must have one short answer"
+    if q["type"] == "input":
+        for a in q["accept"]:
+            if len(a) > 50 or len(a.split()) > 6:
+                return f"free-text answer too long to be typed and matched ({a[:40]!r}...): ask for a term, a name, a number or a short phrase"
+    else:
+        for o in q["options"]:
+            if len(o) > 220:
+                return "an option is longer than 220 characters: keep options short"
+            if len(o.split()) > 5 and o[:1].islower():
+                return f"option cut out of a sentence ({o[:40]!r}...): each option is a full short proposition"
+    if len(re.findall(r"«", prompt)) >= 2 and q["type"] != "multiple" and re.search(r"distinguer|différence", prompt) and len(prompt) < 120:
+        return "templated 'distinguish A from B' frame: describe a concrete situation or a real confusion"
+    return None
+
+
 def cmd_requests(a):
     """One request file per fiche for the writers: what to write (notion, angle), the notions with their gloss, where the fiche is."""
     (OUT / "req").mkdir(parents=True, exist_ok=True)
@@ -436,20 +466,106 @@ def cmd_check(a):
                 raise ValueError("notion or angle")
             S.snap_quote(q, t["body"])
             out = S.validate(q, t)
+            if bad_q := quality_problem(out):
+                raise ValueError(bad_q)
             out["id"] = __import__("hashlib").sha256((t["sha"] + S.norm(out["prompt"])).encode()).hexdigest()[:12]
             kept.append(dict(q=out, notion=k, angle=g, asked=(k, g) in asked, writer="luna"))
         except (ValueError, TypeError, KeyError, AttributeError) as e:
             bad += 1; print(f"question {i}: REFUSED: {e}")
     (OUT / "w").mkdir(parents=True, exist_ok=True)
-    D.write(OUT / "w" / f"{src['topic']}.luna.json", json.dumps(dict(topic=src["topic"], requests=[[r["notion"], r["angle"]] for r in req["requests"]],
+    wf = OUT / "w" / f"{src['topic']}.luna.json"
+    if wf.exists():      # several files may feed one fiche (a first pass, then a rewrite of the refused pairs): merge, re-gated
+        old = [x for x in json.loads(wf.read_text())["kept"] if not quality_problem(x["q"])]
+        have = {x["q"]["id"] for x in kept}
+        kept += [x for x in old if x["q"]["id"] not in have]
+    D.write(wf, json.dumps(dict(topic=src["topic"], requests=[[r["notion"], r["angle"]] for r in req["requests"]],
             kept=kept, rejected={}), ensure_ascii=False, indent=1))
     print(f"{len(kept)} valid, {bad} refused, of {len(src['questions'])}; asked (notion, angle) pairs covered: "
           f"{len({(x['notion'], x['angle']) for x in kept} & asked)}/{len(asked)}")
+    missing = sorted(asked - {(x["notion"], x["angle"]) for x in kept})
+    if missing:
+        print("still to write (notion, angle):", missing)
+
+
+def cmd_load(a):
+    """A copy of the served cache plus the reviewed new questions, never the served database itself:
+    build/notions/merged.sqlite. Old questions get the (notion, angle) on which both taggers agreed; new ones come with theirs.
+    Then the notion x angle matrix of the result."""
+    import shutil
+    S = server()
+    dst = OUT / "merged.sqlite"
+    shutil.copy(OUT / "live.sqlite", dst)
+    topics = {t["id"]: t for t in S.Topics(Path("topics")).all().values()}
+    store = S.Store(str(dst))
+    tagged = added = 0
+    for tid, (n, have) in agreed().items():                           # 1. old questions: label them
+        A_, B_ = load_tags(tid, "A"), load_tags(tid, "B")
+        for qid in set(A_) & set(B_):
+            if A_[qid] == B_[qid] and A_[qid][0] > 0:
+                row = store.db.execute("SELECT json FROM q WHERE id=?", (qid,)).fetchone()
+                if row:
+                    q = json.loads(row[0]); q["notion"] = n["notions"][A_[qid][0] - 1]["name"][:160]; q["angle"] = A_[qid][1]
+                    store.db.execute("UPDATE q SET json=? WHERE id=?", (json.dumps(q, ensure_ascii=False), qid)); tagged += 1
+    store.db.commit()
+    cells = collections.defaultdict(set)                              # (topic, notion name) -> angles
+    for tid, (n, have) in agreed().items():
+        for k, ang in have.items():
+            cells[(tid, n["notions"][k - 1]["name"][:160])] |= ang
+    for wf in sorted((OUT / "w").glob("*.luna.json")):                # 2. new questions that a reviewer accepted
+        rf = OUT / "r" / wf.name
+        if not rf.exists():
+            continue
+        ok = {v["id"] for v in json.loads(rf.read_text())["verdicts"] if v["ok"]}
+        w = json.loads(wf.read_text()); tid = w["topic"]
+        r2f = OUT / "r2" / wf.name
+        if r2f.exists():          # a second, stronger reviewer: must also accept, and its blind answer must match the key
+            r2 = json.loads(r2f.read_text()); keyed = {x["q"]["id"]: x["q"] for x in w["kept"]}
+            good = set()
+            for v in r2["verdicts"]:
+                q = keyed.get(v["id"])
+                if q and v["ok"] and (q["type"] == "input" or sorted(r2.get("answers", {}).get(v["id"], [])) == sorted(q["correct"])):
+                    good.add(v["id"])
+            ok &= good
+        n = json.loads((OUT / "n" / f"{tid}.json").read_text())
+        qs = []
+        for x in w["kept"]:
+            if x["q"]["id"] in ok:
+                q = dict(x["q"]); q["notion"] = n["notions"][x["notion"] - 1]["name"][:160]; q["angle"] = x["angle"]
+                qs.append(q)
+        for q in store.add(topics[tid], qs):
+            added += 1; cells[(tid, q["notion"])].add(q["angle"])
+    print(f"{tagged} old questions labelled, {added} new questions added -> {dst}")
+    per = collections.defaultdict(lambda: [0, 0, collections.Counter()])
+    for tid, (n, _) in agreed().items():
+        for x in n["notions"]:
+            c = per[n["course"]]; got = cells.get((tid, x["name"][:160]), set())
+            c[0] += 1; c[1] += len(got) >= 3
+            for g in got: c[2][g] += 1
+    for course, (tot, solid, ang) in per.items():
+        print(f"{course}: {tot} notions, solid (>=3 angles) {solid} = {100 * solid // max(1, tot)}%; cells {dict(ang)}")
+
+
+def cmd_blind(a):
+    """What a reviewer sees: the questions without their keys (build/notions/blind/<topic>.json), so that the answer is given
+    before the key is known. The keys stay in w/<topic>.luna.json."""
+    (OUT / "blind").mkdir(parents=True, exist_ok=True)
+    n = 0
+    for wf in sorted((OUT / "w").glob("*.luna.json")):
+        w = json.loads(wf.read_text())
+        if not w["kept"]:
+            continue
+        qs = [dict(id=x["q"]["id"], angle=x["angle"], type=x["q"]["type"], prompt=x["q"]["prompt"],
+                   **({"options": x["q"]["options"]} if "options" in x["q"] else {}), **({"context": x["q"]["context"]} if "context" in x["q"] else {}))
+              for x in w["kept"]]
+        D.write(OUT / "blind" / wf.name, json.dumps(dict(topic=w["topic"], fiche=str(next(Path("topics").glob(f"*/{w['topic']}.md"))), questions=qs),
+                                                     ensure_ascii=False, indent=1))
+        n += len(qs)
+    print(n, "questions in", len(list((OUT / "blind").glob("*.json"))), "files")
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["notions", "tag", "matrix", "gaps", "write", "review", "requests", "check"])
+    ap.add_argument("cmd", choices=["notions", "tag", "matrix", "gaps", "write", "review", "requests", "check", "load", "blind"])
     ap.add_argument("--only", default=""); ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--taggers", default="AB"); ap.add_argument("--limit", type=int, default=0)
     a = ap.parse_args()
