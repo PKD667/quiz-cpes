@@ -166,3 +166,35 @@ the ceiling is the 4B model with a 4k context, not the wording. Also added: reje
 Later round, whole fiche in the prompt, three examples per level (12 topics x 4 questions; valid of 48 / mean / depth):
 one line chosen first 42 / 2.63 / 1.79; 2-3 linked lines 43 / 2.65 / 1.93; question first then cite 44 / 2.66 / 1.93 (default);
 two passes (draft, then refine) 28 / 2.25 / 1.96, removed: the second pass damages drafts from a model this small.
+
+## Runtime cost, measured (2026-12-15)
+
+`python3.14 e2e/bench.py https://unsuspicious.science --reps 4` from a Mac in France, over HTTPS through indus to the tnp
+failover, before and after. The "after" figures are the same script on the same code on 127.0.0.1 (server cost only; the
+network share is the "before" minus them) until the new build is deployed.
+
+| request | before (public) | after (local server) | what changed |
+|---|---|---|---|
+| `GET` main JS bundle | 427 kB, 838 ms | 131 kB gzip, 11 ms server | gzip, kept per file and mtime |
+| `GET /quiz/topics` | 210 kB, 604 ms | 57 kB gzip, ETag, 304 when unchanged | gzip; body built once per change of topics or cache |
+| `GET /quiz/coverage` | 1 223 ms every time | 11 ms (first call 0.8 s) | cached on (topics revision, cache version) |
+| `POST /quiz/verdict` (bilan) | 10 819 ms, and the model's text was discarded each time seen | 56 ms | no model call by default (`QUIZ_BILAN_MODEL=1` turns it back on) |
+| `POST /quiz/grade`, a non-answer | 3 980 ms median (worst 7 263) | 10 ms | "je ne sais pas", "?", empty: wrong without the grader; same answer twice: judged once |
+| first free-text grade of a session | cold model load, up to 20 s | not measured | `POST /quiz/warm` when a series holds a free-text question, at most every 45 s |
+
+Why the bilan model was dropped: on tnp the failover logs show every bilan since 14 Dec fell back to the server-written text
+("bilan written without the model", 3 of 3), after a wait of about 10 s. The bilan is now written by code: score, then fiches
+worst first with how many were missed, the fiche notions the missed questions were about (the concept sharing most words with the
+question and its evidence line; none named when nothing is shared, 158 of 2 501 questions) and pages. This is a heuristic on the
+fiches' `concepts` field, not a judgement of the student's understanding.
+
+Not changed, and why: question retrieval from the cache is already 15 ms of server time; what a student waits for there is the
+network. A series that outruns the cache still waits for the free OpenRouter models, which is outside this code.
+
+## Fiches that do not come from the teacher's slides
+
+The UE plan lists six CMs; the ENS folder holds the slides of three (ADN, Immunologie, Biotechnologie). Virologie, Cancérologie
+and Bactériologie, and the vaccine part, are covered by `pipeline/manual.py` from the draft revision manual (`~/ENS/Santé commune 1
+- Manuel de révision.pdf`), which is AI-written and unreviewed. Those fiches carry `origin:` in their front matter and
+"Manuel de révision (brouillon non relu)" as their source. The references the manual cites were checked to exist (Crossref);
+their content could mostly not be read by the checker, so a claim of the manual is not thereby confirmed.

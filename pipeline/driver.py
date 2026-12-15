@@ -369,13 +369,16 @@ def cmd_apply(a):
             fm = ["---", f"id: {st['id']}", f'title: "{title}"', f"course: {course}",
                   f'source: "{st["rel"].replace(chr(34), chr(39))}"', f"pages: [{st['first']}, {st['last']}]",
                   f"tokens_est: {st['tokens_est']}", f"concepts: {json.dumps(st['concepts'], ensure_ascii=False)}",
-                  f"worker: {st['model']}", "reviewed_by: haiku-5.5", "---", "", f"# {title}", ""]
+                  f"worker: {st['model']}", f"reviewed_by: {st.get('reviewer', 'haiku-5.5')}",
+                  *([f"origin: {st['origin']}"] if st.get("origin") else []), "---", "", f"# {title}", ""]
             (out / course).mkdir(exist_ok=True)
             write(out / course / f"{st['id']}.md", "\n".join(fm) + body)
             st["status"] = "accepted"; c["accepted"] += 1
         elif st["revisions"] >= MAX_REVISIONS:
             st["status"] = "quarantined"; c["quarantined"] += 1
             fail(f"quarantined {st['id']}", f"{st['title']}: rejected {st['revisions']+1} times")
+        elif st["model"] == "haiku":          # written by a subagent: fixed by one too (agent.py fix), not by a free model
+            c["to_fix"] = c.get("to_fix", 0) + 1; continue
         else:
             redo.append((st, td, vf, v))
             continue

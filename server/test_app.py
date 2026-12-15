@@ -1,5 +1,5 @@
 """Backend tests: python3 -m unittest server/test_app.py  (stdlib only, fake AI endpoint)."""
-import json, math, os, sys, tempfile, zlib, threading, unittest, urllib.request, urllib.error
+import gzip, json, math, os, sys, tempfile, time, types, zlib, threading, unittest, urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -780,6 +780,120 @@ class JudgeTest(unittest.TestCase):
         self.assertEqual(g.judge({"title": "t", "body": "b"}, [dict(good(), id="0")], rejected), [])
         self.assertEqual(g.calls, 2)
         self.assertEqual(rejected, ["judge unavailable"])
+
+class Runtime(Base):
+    """What a student feels: bytes on the wire, work not repeated, answers that need no model."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.static = Path(cls.tmp.name) / "dist"
+        (cls.static / "assets").mkdir(parents=True)
+        (cls.static / "index.html").write_text("<html>" + "x" * 3000 + "</html>")
+        (cls.static / "assets" / "app-abc.js").write_text("let a = 1;\n" * 2000)
+        cls.app.static = cls.static
+
+    def get(self, path, **headers):
+        r = urllib.request.Request(self.base + path, headers=headers)
+        try:
+            with urllib.request.urlopen(r) as x:
+                return x.status, dict(x.headers), x.read()
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers), e.read()
+
+    def test_json_is_gzipped_only_when_asked_and_decodes_to_the_same_bytes(self):
+        with mock.patch.object(A, "GZIP_MIN", 10):          # the one-fiche fixture is under the real threshold
+            self.get("/quiz/topics")
+            _, h0, plain = self.get("/quiz/topics", **{"Accept-Encoding": "identity"})
+            self.assertNotIn("Content-Encoding", h0)
+            s, h, packed = self.get("/quiz/topics", **{"Accept-Encoding": "gzip"})
+        self.assertEqual((s, h["Content-Encoding"], h["Vary"]), (200, "gzip", "Accept-Encoding"))
+        self.assertEqual(gzip.decompress(packed), plain); self.assertLess(len(packed), len(plain))
+
+    def test_etag_revalidates_with_no_body(self):
+        _, h, _ = self.get("/quiz/topics", **{"Accept-Encoding": "gzip"})
+        self.assertIn("ETag", h)
+        s, h2, body = self.get("/quiz/topics", **{"Accept-Encoding": "gzip", "If-None-Match": h["ETag"]})
+        self.assertEqual((s, body), (304, b"")); self.assertEqual(h2["ETag"], h["ETag"])
+
+    def test_tree_and_coverage_are_built_once_until_something_changes(self):
+        a, c = self.app.tree_json(), self.app.coverage_json()
+        had = json.loads(c)["total"]["questions"]
+        self.assertIs(a, self.app.tree_json()); self.assertIs(c, self.app.coverage_json())
+        self.store.add(self.topic, [A.validate(good(prompt="Quel cratère marque la fin du Crétacé ?", evidence=on(5)), self.topic)])
+        self.assertIsNot(c, self.app.coverage_json()); self.assertIsNot(a, self.app.tree_json())
+        self.assertEqual(json.loads(self.app.coverage_json())["total"]["questions"], had + 1)
+
+    def test_static_files_are_gzipped_and_only_the_page_revalidates(self):
+        s, h, packed = self.get("/assets/app-abc.js", **{"Accept-Encoding": "gzip"})
+        self.assertEqual(h["Content-Encoding"], "gzip"); self.assertNotIn("ETag", h)
+        self.assertIn("immutable", h["Cache-Control"]); self.assertIn(b"let a = 1;", gzip.decompress(packed))
+        s, h, _ = self.get("/", **{"Accept-Encoding": "gzip"})
+        self.assertIn("ETag", h)
+        self.assertEqual(self.get("/", **{"If-None-Match": h["ETag"], "Accept-Encoding": "gzip"})[0], 304)
+
+    def test_non_answers_are_recognised_and_real_ones_are_not(self):
+        for x in ("je ne sais pas", "Je sais pas.", "?", "...", "jsp", "aucune idée", "rien", "  "):
+            with self.subTest(x):
+                self.assertTrue(A.non_answer(x))
+        for x in ("impact de météorite", "non", "oui", "le CO2", "0", "ADN polymérase"):
+            with self.subTest(x):
+                self.assertFalse(A.non_answer(x))
+
+    def test_grader_is_not_asked_for_non_answers_or_the_same_answer_twice(self):
+        class Stub:
+            calls = 0
+            def grade(self, prompt, answer, accept):
+                Stub.calls += 1
+                return {"ok": False, "close": False, "score": None, "method": "sens"}
+        q = A.validate({"type": "input", "prompt": "Comment nomme-t-on la cicatrice géologique laissée par un impact ?",
+                        "accept": ["astroblème"], "explanation": "Définition.",
+                        "evidence": {"quote": LINES[6], "page": 43}}, self.topic)
+        self.store.add(self.topic, [q])
+        keep, self.app.grader = self.app.grader, Stub()
+        try:
+            ask = lambda a: self.post("/quiz/grade", {"topic": "abc123def456-01", "id": q["id"], "answer": a})[1]
+            self.assertFalse(ask("je ne sais pas")["ok"]); self.assertEqual(Stub.calls, 0)
+            ask("un cratère"); ask("Un  cratère"); self.assertEqual(Stub.calls, 1)
+            ask("un volcan"); self.assertEqual(Stub.calls, 2)
+            self.assertTrue(ask("astroblème")["ok"]); self.assertEqual(Stub.calls, 2)
+        finally:
+            self.app.grader = keep
+
+    def test_warm_up_is_sent_once_in_a_while(self):
+        g = A.DecisionGrader("http://10.0.0.1:9")
+        with mock.patch.object(g, "_ping") as ping:
+            self.assertTrue(g.warm()); self.assertFalse(g.warm())
+            for _ in range(50):
+                if ping.called:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(ping.call_count, 1)
+        self.assertEqual(A.App.warm(types.SimpleNamespace(grader=None)), {"ok": False})
+
+    def test_bilan_names_the_notions_and_counts_the_misses_without_a_model(self):
+        t = self.topic
+        q = A.validate(good(prompt="Comment nomme-t-on la cicatrice laissée par un impact ?", options=["astroblème", "cratère", "caldeira"],
+                            correct=[0], evidence={"quote": LINES[6], "page": 43}), t)
+        self.assertEqual(A.notion_of(t, q), "astroblème")
+        self.assertIsNone(A.notion_of(t, {"prompt": "Quelle vitesse ?", "evidence": {"quote": "rien de commun ici"}}))
+        text = A.plain_bilan(1, 3, {"Crises et météorites": [43, 44], "Autre fiche": []},
+                             {"Crises et météorites": {"asked": 2, "missed": 2, "notions": ["astroblème"]}, "Autre fiche": {"asked": 1, "missed": 0, "notions": []}})
+        self.assertIn("1 bonne réponse sur 3. À relire : Crises et météorites (2 ratées sur 2 ; p. 43, 44 ; notions : astroblème)", text)
+        self.assertLess(text.index("Crises"), text.index("Autre fiche"))
+
+    def test_bilan_is_instant_and_never_calls_the_model_unless_asked(self):
+        q = A.validate(good(), self.topic); self.store.add(self.topic, [q])
+        Fake.reply = "Un paragraphe écrit par le modèle, assez long pour être gardé tel quel par le serveur."
+        before = getattr(Fake, "last_body", None)
+        self.app.model_bilan = False
+        try:
+            code, r = self.post("/quiz/verdict", {"items": [{"topic": "abc123def456-01", "id": q["id"], "ok": False}]})
+        finally:
+            self.app.model_bilan = True
+        self.assertEqual(code, 200); self.assertIn("À relire : Crises et météorites (1 ratée sur 1 ; p. 43", r["text"])
+        self.assertIs(getattr(Fake, "last_body", None), before)
+
 
 if __name__ == "__main__":
     unittest.main()

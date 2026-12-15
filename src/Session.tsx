@@ -70,6 +70,7 @@ export function Session({ mode, onExit, onFiche }: Props) {
           if (ctl.signal.aborted) return
           got += 1
           topicOf.current[q.id] = topic
+          if (q.type === "input" && got === 1) api.warm()
           setQueue((old) => [...old, q])
           setLoading(false) // the first one is enough to start
         }, ctl.signal)
@@ -78,6 +79,7 @@ export function Session({ mode, onExit, onFiche }: Props) {
         cs.forEach((c) => (topicOf.current[c.q.id] = c.topic))
         if (!cs.length) throw new Error("Aucune révision prévue.")
         setQueue(cs.map((c) => c.q))
+        if (cs.some((c) => c.q.type === "input")) api.warm()
       }
     } catch (e) {
       // with questions already on screen a late failure only ends the series earlier

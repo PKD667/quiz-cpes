@@ -23,7 +23,7 @@ Config (env): QUIZ_TOPICS, QUIZ_DB, QUIZ_AI_URL (default USI_AI_URL), QUIZ_MODEL
   QUIZ_EMBED_MODEL (+ QUIZ_EMBED_URL, QUIZ_EMBED_OK, QUIZ_EMBED_CLOSE): embedding model for grading free-text answers;
   without it free-text answers are graded by text match only.
 """
-import hashlib, ipaddress, json, math, os, random, re, sqlite3, sys, threading, time, unicodedata, urllib.request, urllib.error
+import gzip, hashlib, ipaddress, json, math, os, random, re, sqlite3, sys, threading, time, unicodedata, urllib.request, urllib.error
 from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -60,7 +60,7 @@ def parse_topic(path: Path):
 
 class Topics:
     def __init__(self, root: Path):
-        self.root, self._cache, self._stamp = root, {}, None
+        self.root, self._cache, self._stamp, self.rev = root, {}, None, 0
 
     def all(self):
         files = sorted(self.root.rglob("*.md"))
@@ -77,6 +77,7 @@ class Topics:
                 print(f"topics: keeping the previous set, {e}", file=sys.stderr, flush=True)
                 return self._cache
             self._cache, self._stamp = fresh, stamp      # one reference swap: readers never see a half-built dict
+            self.rev += 1                                # what the cached /quiz/topics and /quiz/coverage bodies depend on
         return self._cache
 
 
@@ -677,6 +678,11 @@ class Store:
             self.db.commit()
         return stored
 
+    def version(self):
+        """Changes whenever a question is added or removed: the key of everything computed from the cache."""
+        with self.lock:
+            return tuple(self.db.execute("SELECT COUNT(*), COALESCE(MAX(ts), 0) FROM q").fetchone())
+
     def counts(self):
         with self.lock:
             return dict(self.db.execute("SELECT topic, COUNT(*) FROM q WHERE ver LIKE ? GROUP BY topic", (PROMPT_VERSION + ":%",)))
@@ -1140,16 +1146,55 @@ def same_question(a: dict, b: dict) -> bool:
     return small <= (y if small is x else x) or (len(x & y) / len(small) >= 0.75 and bool(answer_of(a) & answer_of(b)))
 
 
-def plain_bilan(right: int, total: int, reread: dict) -> str:
-    """The bilan without a model: the score and what to reread, fiche by fiche, with pages."""
+def plain_bilan(right: int, total: int, reread: dict, detail: dict | None = None) -> str:
+    """The bilan without a model: the score, then what to reread, worst fiche first, with how many were missed, the
+    notions the missed questions were about, and pages."""
     head = f"{right} bonne{'s' if right > 1 else ''} réponse{'s' if right > 1 else ''} sur {total}."
     if not reread:
         return head + " Toutes les réponses sont justes."
+    detail = detail or {}
     parts = []
-    for title, pages in reread.items():
-        ps = sorted(pages)
-        parts.append(title + (f" (p. {', '.join(map(str, ps))})" if ps else ""))
+    for title in sorted(reread, key=lambda t: -detail.get(t, {}).get("missed", 0)):
+        ps, d = sorted(reread[title]), detail.get(title, {})
+        bits = []
+        if d.get("missed"):
+            bits.append(f"{d['missed']} ratée{'s' if d['missed'] > 1 else ''} sur {d['asked']}")
+        if ps:
+            bits.append("p. " + ", ".join(map(str, ps)))
+        if d.get("notions"):
+            bits.append("notions : " + ", ".join(d["notions"]))
+        parts.append(title + (f" ({' ; '.join(bits)})" if bits else ""))
     return head + " À relire : " + " ; ".join(parts) + "."
+
+
+def notion_of(topic: dict, q: dict):
+    """The fiche concept a question is about: the one sharing the most content words with the question and the line
+    that answers it. None when nothing is shared (a bilan names no notion rather than a wrong one)."""
+    qs = stems(q["prompt"] + " " + q["evidence"]["quote"])
+    best, score, size = None, 0, 0
+    for c in topic.get("concepts") or []:
+        sc = stems(c)
+        n = len(sc & qs)
+        if n and (n > score or (n == score and len(sc) < size)):      # most shared words, then the shorter concept
+            best, score, size = c, n, len(sc)
+    return best
+
+
+GZIP_MIN = 1024
+GZIP_TYPES = ("text/", "application/json", "application/javascript", "image/svg+xml")
+_GZ = {}
+
+
+def squeeze(data: bytes, key=None) -> bytes:
+    """gzip, kept by (path, mtime) for static files so a bundle is compressed once, not on every request."""
+    if key is not None and key in _GZ:
+        return _GZ[key]
+    out = gzip.compress(data, 6, mtime=0)
+    if key is not None:
+        if len(_GZ) > 64:
+            _GZ.clear()
+        _GZ[key] = out
+    return out
 
 
 MSG_BUSY = "Service temporairement occupé."
@@ -1179,6 +1224,15 @@ def literal_match(accept, answer):
     return any(normalize(x) == normalize(answer) for x in accept)
 
 
+NON_ANSWER = re.compile(r"(je )?(ne )?(sais|connais|vois|me souviens)( pas| plus)?( rien)?|jsp|nsp|idk|rien|"
+                        r"(aucune|pas d|sans|pas la moindre) idee|aucune")
+
+
+def non_answer(answer: str) -> bool:
+    """An answer that says nothing about the question: no letters or digits, or an admission. Never a right one."""
+    return not any(c.isalnum() for c in answer) or bool(NON_ANSWER.fullmatch(words(answer)))
+
+
 class DecisionGrader:
     """Client for tnp's pinned Jev v4 scorer. The two questions and thresholds
     come from the held-out French-answer run in quiz-ab/jev4/held.py."""
@@ -1196,6 +1250,22 @@ class DecisionGrader:
         self.url = url.rstrip("/") + "/v1/decide"
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
         self.slots = threading.BoundedSemaphore(2)
+        self._warm_at, self._warm_mu = 0.0, threading.Lock()
+
+    def warm(self):
+        """Ask for one throwaway decision in the background, at most every 45 s. False when one was sent lately."""
+        with self._warm_mu:
+            if time.monotonic() - self._warm_at < 45:
+                return False
+            self._warm_at = time.monotonic()
+        threading.Thread(target=self._ping, daemon=True).start()
+        return True
+
+    def _ping(self):
+        try:
+            self.grade("Quelle est la réponse ?", "la réponse", ["la réponse"])
+        except Exception as e:                       # a warm-up is never worth a log line of its own
+            print(f"warm-up: {type(e).__name__}", file=sys.stderr, flush=True)
 
     def grade(self, prompt, answer, accept):
         body = {"state": f"Question : {prompt}\nRéponse attendue : {' OU '.join(accept)}\nRéponse de l'étudiant : {answer}",
@@ -1322,9 +1392,11 @@ class Job:
 
 class App:
     def __init__(self, topics: Topics, store: Store, gen: Generator, static: Path | None, limit: RateLimit | None = None,
-                 embedder: "Embedder | None" = None, grader: "DecisionGrader | None" = None):
+                 embedder: "Embedder | None" = None, grader: "DecisionGrader | None" = None, model_bilan: bool = True):
         self.topics, self.store, self.gen, self.static, self.embedder = topics, store, gen, static, embedder
-        self.grader = grader
+        self.grader, self.model_bilan = grader, model_bilan
+        self._tree = self._coverage = None             # (key, bytes): rebuilt only when the topics or the cache change
+        self._graded, self._graded_mu = {}, threading.Lock()
         self.limit = limit or RateLimit()
         self.jobs, self.mu = {}, threading.Lock()
         self.background = threading.Semaphore(1)     # at most one refill nobody waits for: a reader always finds a slot
@@ -1369,8 +1441,29 @@ class App:
                 self.background.release()
             job.finish()
 
-    def tree(self):
+    def tree_json(self):
         counts = self.store.counts()
+        self.topics.all()
+        key = (self.topics.rev, tuple(sorted(counts.items())))
+        hit = self._tree
+        if hit and hit[0] == key:
+            return hit[1]
+        raw = json.dumps(self.tree(counts), ensure_ascii=False).encode()
+        self._tree = (key, raw)
+        return raw
+
+    def coverage_json(self):
+        self.topics.all()
+        key = (self.topics.rev, self.store.version())
+        hit = self._coverage
+        if hit and hit[0] == key:
+            return hit[1]
+        raw = json.dumps(self.coverage(), ensure_ascii=False).encode()
+        self._coverage = (key, raw)
+        return raw
+
+    def tree(self, counts=None):
+        counts = self.store.counts() if counts is None else counts
         courses = {}
         for t in self.topics.all().values():
             c = courses.setdefault(t["course"], {"id": t["course"], "title": t["source"].split("/")[0], "topics": []})
@@ -1429,7 +1522,18 @@ class App:
             # A substring match would accept a sentence that negates the key.
             if literal_match(accept, answer):
                 return {**out, "ok": True, "close": False, "score": 1.0, "method": "texte"}
-            return {**out, **self.grader.grade(q["prompt"], answer, accept)}
+            if non_answer(answer):                       # "je ne sais pas" is wrong: no reason to wake a model for it
+                return {**out, "ok": False, "close": False, "score": None, "method": "texte"}
+            key = (req["id"], words(answer))
+            with self._graded_mu:
+                hit = self._graded.get(key)
+            if hit is None:                              # the same answer to the same question is not judged twice
+                hit = self.grader.grade(q["prompt"], answer, accept)
+                with self._graded_mu:
+                    if len(self._graded) > 2000:
+                        self._graded.clear()
+                    self._graded[key] = hit
+            return {**out, **hit}
         if text_match(accept, answer):
             return {**out, "ok": True, "close": False, "score": 1.0, "method": "texte"}
         if not self.embedder:
@@ -1441,6 +1545,10 @@ class App:
         return {**out, "ok": sim >= self.embedder.ok, "close": self.embedder.close <= sim < self.embedder.ok,
                 "score": round(sim, 3), "method": "sens"}
 
+    def warm(self, req=None):
+        """A series with free-text questions is starting: wake the grader now, it unloads its model when idle."""
+        return {"ok": bool(self.grader and self.grader.warm())}
+
     def verdict(self, req):
         """A short paragraph on what to study, written from the questions the student missed."""
         if not isinstance(req, dict) or not isinstance(req.get("items"), list):
@@ -1448,27 +1556,37 @@ class App:
         items = [x for x in req["items"][:30] if isinstance(x, dict)]
         if not items:
             raise ValueError("no items")
-        missed, topics, right, reread = [], [], 0, {}
+        missed, topics, right, reread, detail = [], [], 0, {}, {}
         for x in items:
             t, q = self.find(x.get("topic"), x.get("id"))
             if t["title"] not in topics:
                 topics.append(t["title"])
+            d = detail.setdefault(t["title"], {"asked": 0, "missed": 0, "notions": []})
+            d["asked"] += 1
             if x.get("ok") is True:
                 right += 1
                 continue
+            d["missed"] += 1
+            n = notion_of(t, q)
+            if n and n not in d["notions"] and len(d["notions"]) < 3:
+                d["notions"].append(n)
             ev = q["evidence"]
             page = f", p.{ev['page']}" if ev.get("page") is not None else ""
             missed.append(f"- {q['prompt'][:200]} → cours ({t['title']}{page}) : « {ev['quote'][:240]} »")
             pages = reread.setdefault(t["title"], [])
             if ev.get("page") is not None and ev["page"] not in pages:
                 pages.append(ev["page"])
-        try:
-            text = self.gen.verdict(right, len(items), missed, topics)
-            if echoes(text, VERDICT_USER.split("{")[0], run=6):
-                raise Upstream(MSG_BAD_OUTPUT)          # a small model copied its instructions back
-        except (Upstream, Busy) as e:
-            print(f"bilan written without the model: {e}", file=sys.stderr, flush=True)
-            text = plain_bilan(right, len(items), reread)
+        text = None
+        if self.model_bilan:        # off in production: the small local model's paragraph was thrown away every time seen
+            try:
+                said = self.gen.verdict(right, len(items), missed, topics)
+                if echoes(said, VERDICT_USER.split("{")[0], run=6):
+                    raise Upstream(MSG_BAD_OUTPUT)          # a small model copied its instructions back
+                text = said
+            except (Upstream, Busy) as e:
+                print(f"bilan written without the model: {e}", file=sys.stderr, flush=True)
+        if text is None:
+            text = plain_bilan(right, len(items), reread, detail)
         return {"text": text}
 
     def questions(self, req):
@@ -1535,8 +1653,24 @@ def make_handler(app: App, trust_proxy: bool = False):
                 return self.headers["X-Real-IP"].strip()[:64]
             return self.client_address[0]
 
-        def send(self, code, obj=None, raw=None, ctype="application/json", extra=None):
+        def send(self, code, obj=None, raw=None, ctype="application/json", extra=None, etag=False, gzkey=None):
             data = raw if raw is not None else json.dumps(obj, ensure_ascii=False).encode()
+            extra = dict(extra or {})
+            if code == 200 and len(data) >= GZIP_MIN and ctype.startswith(GZIP_TYPES):
+                extra["Vary"] = "Accept-Encoding"
+                if "gzip" in (self.headers.get("Accept-Encoding") or ""):
+                    data = squeeze(data, gzkey)
+                    extra["Content-Encoding"] = "gzip"
+            if etag and code == 200:
+                tag = '"' + hashlib.sha1(data).hexdigest()[:20] + '"'      # of the bytes sent: the gzip and plain forms differ
+                extra["ETag"] = tag
+                if tag in (self.headers.get("If-None-Match") or ""):
+                    self.send_response(304)
+                    for k in ("ETag", "Vary", "Cache-Control"):
+                        if k in extra:
+                            self.send_header(k, extra[k])
+                    self.end_headers()
+                    return
             self.send_response(code)
             self.send_header("Content-Type", ctype + ("; charset=utf-8" if ctype.startswith("text") or ctype.endswith("json") else ""))
             self.send_header("Content-Length", str(len(data)))
@@ -1545,7 +1679,7 @@ def make_handler(app: App, trust_proxy: bool = False):
                              "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
                              "font-src 'self'; connect-src 'self'; object-src 'none'; form-action 'none'; "
                              "frame-ancestors 'none'; base-uri 'none'")
-            for k, v in (extra or {}).items():
+            for k, v in extra.items():
                 self.send_header(k, v)
             self.end_headers()
             self.wfile.write(data)
@@ -1574,6 +1708,8 @@ def make_handler(app: App, trust_proxy: bool = False):
                 out = fn()
                 if hasattr(out, "__next__"):
                     return self.stream(next(out), out)            # an error before the first line keeps its HTTP status
+                if isinstance(out, bytes):                        # a body built once per change: revalidated by ETag
+                    return self.send(200, raw=out, etag=True, extra={"Cache-Control": "no-cache"})
                 self.send(200, out)
             except NotFound as e:
                 self.send(404, {"error": str(e)})
@@ -1596,9 +1732,9 @@ def make_handler(app: App, trust_proxy: bool = False):
             if p == "/quiz/health":
                 return self.api(lambda: {"ok": True, "topics": len(app.topics.all())})
             if p == "/quiz/topics":
-                return self.api(app.tree)
+                return self.api(app.tree_json)
             if p == "/quiz/coverage":
-                return self.api(app.coverage)
+                return self.api(app.coverage_json)
             if p.startswith("/quiz/topics/"):
                 def one():
                     t = app.topics.all().get(p.rsplit("/", 1)[1])
@@ -1611,7 +1747,8 @@ def make_handler(app: App, trust_proxy: bool = False):
             return self.static(p)
 
         def do_POST(self):
-            route = {"/quiz/questions": app.questions, "/quiz/grade": app.grade, "/quiz/verdict": app.verdict}.get(
+            route = {"/quiz/questions": app.questions, "/quiz/grade": app.grade, "/quiz/verdict": app.verdict,
+                     "/quiz/warm": app.warm}.get(
                 self.path.split("?")[0])
             if route is None:
                 return self.send(404, {"error": MSG_NOT_FOUND})
@@ -1648,7 +1785,7 @@ def make_handler(app: App, trust_proxy: bool = False):
                      ".png": "image/png", ".json": "application/json", ".ico": "image/x-icon"}
             cache = "public, max-age=31536000, immutable" if "/assets/" in str(f) else "no-cache"
             self.send(200, raw=f.read_bytes(), ctype=types.get(f.suffix, "application/octet-stream"),
-                      extra={"Cache-Control": cache})
+                      extra={"Cache-Control": cache}, etag="/assets/" not in str(f), gzkey=(str(f), f.stat().st_mtime_ns))
     return H
 
 
@@ -1703,7 +1840,8 @@ def main():
         gen = OpenRouterGenerator([m.strip() for m in models.split(",")], key, local)
     else:
         gen = local
-    app = App(ts, store, gen, static, embedder=embedder, grader=DecisionGrader(decide) if decide else None)
+    app = App(ts, store, gen, static, embedder=embedder, grader=DecisionGrader(decide) if decide else None,
+              model_bilan=os.environ.get("QUIZ_BILAN_MODEL") == "1")
     port = int(os.environ.get("PORT", "8787"))
     srv = BoundedServer((os.environ.get("HOST", "127.0.0.1"), port),
                         make_handler(app, trust_proxy=os.environ.get("QUIZ_TRUST_PROXY") == "1"))

@@ -57,3 +57,6 @@ export const grade = (topic: string, id: string, answer: string) => post<Grade>(
 // A short paragraph on what to study, written from the questions that were missed.
 export const verdict = (items: { topic: string; id: string; ok: boolean }[]) =>
   post<{ text: string }>("/quiz/verdict", { items }).then((d) => d.text)
+
+// A series with free-text questions is starting: the grader's model unloads when idle, so wake it now (best effort).
+export const warm = () => { void fetch("/quiz/warm", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => undefined) }
