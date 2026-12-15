@@ -513,19 +513,21 @@ def cmd_load(a):
             cells[(tid, n["notions"][k - 1]["name"][:160])] |= ang
     for wf in sorted((OUT / "w").glob("*.luna.json")):                # 2. new questions that a reviewer accepted
         rf = OUT / "r" / wf.name
-        if not rf.exists():
+        has_r2 = any((OUT / "r2").glob(f"{wf.name[:-5]}*.json"))
+        if not rf.exists() and not has_r2:
             continue
-        ok = {v["id"] for v in json.loads(rf.read_text())["verdicts"] if v["ok"]}
+        ok = {v["id"] for v in json.loads(rf.read_text())["verdicts"] if v["ok"]} if rf.exists() else set()
         w = json.loads(wf.read_text()); tid = w["topic"]
-        r2f = OUT / "r2" / wf.name
-        if r2f.exists():          # a second, stronger reviewer: must also accept, and its blind answer must match the key
-            r2 = json.loads(r2f.read_text()); keyed = {x["q"]["id"]: x["q"] for x in w["kept"]}
-            good = set()
-            for v in r2["verdicts"]:
-                q = keyed.get(v["id"])
-                if q and v["ok"] and (q["type"] == "input" or sorted(r2.get("answers", {}).get(v["id"], [])) == sorted(q["correct"])):
-                    good.add(v["id"])
-            ok &= good
+        r2s = sorted((OUT / "r2").glob(f"{wf.name[:-5]}*.json"))
+        if r2s:                   # the stronger reviewer decides alone (the free one solves maths badly): its blind answer must match the key
+            keyed = {x["q"]["id"]: x["q"] for x in w["kept"]}
+            ok = set()            # a question nobody has judged is not loaded
+            for r2f in r2s:
+                r2 = json.loads(r2f.read_text())
+                for v in r2["verdicts"]:
+                    q = keyed.get(v["id"])
+                    if q and v["ok"] and (q["type"] == "input" or sorted(r2.get("answers", {}).get(v["id"], [])) == sorted(q["correct"])):
+                        ok.add(v["id"])
         n = json.loads((OUT / "n" / f"{tid}.json").read_text())
         qs = []
         for x in w["kept"]:
@@ -534,6 +536,7 @@ def cmd_load(a):
                 qs.append(q)
         for q in store.add(topics[tid], qs):
             added += 1; cells[(tid, q["notion"])].add(q["angle"])
+    D.write(OUT / "cells.json", json.dumps({f"{t}|{n}": sorted(g) for (t, n), g in cells.items()}, ensure_ascii=False))
     print(f"{tagged} old questions labelled, {added} new questions added -> {dst}")
     per = collections.defaultdict(lambda: [0, 0, collections.Counter()])
     for tid, (n, _) in agreed().items():
@@ -548,24 +551,61 @@ def cmd_load(a):
 def cmd_blind(a):
     """What a reviewer sees: the questions without their keys (build/notions/blind/<topic>.json), so that the answer is given
     before the key is known. The keys stay in w/<topic>.luna.json."""
-    (OUT / "blind").mkdir(parents=True, exist_ok=True)
+    delta = a.only == "delta"        # only what no second review has judged yet, into blind2/ (its verdicts go to r2/<id>.luna.b.json)
+    d = OUT / ("blind2" if delta else "blind"); d.mkdir(parents=True, exist_ok=True)
     n = 0
     for wf in sorted((OUT / "w").glob("*.luna.json")):
         w = json.loads(wf.read_text())
+        judged = set()
+        for r2 in (OUT / "r2").glob(f"{wf.name[:-5]}*.json"):
+            judged |= {v["id"] for v in json.loads(r2.read_text())["verdicts"]}
+        if delta:
+            w = dict(w, kept=[x for x in w["kept"] if x["q"]["id"] not in judged])
         if not w["kept"]:
             continue
         qs = [dict(id=x["q"]["id"], angle=x["angle"], type=x["q"]["type"], prompt=x["q"]["prompt"],
                    **({"options": x["q"]["options"]} if "options" in x["q"] else {}), **({"context": x["q"]["context"]} if "context" in x["q"] else {}))
               for x in w["kept"]]
-        D.write(OUT / "blind" / wf.name, json.dumps(dict(topic=w["topic"], fiche=str(next(Path("topics").glob(f"*/{w['topic']}.md"))), questions=qs),
-                                                     ensure_ascii=False, indent=1))
+        D.write(d / wf.name, json.dumps(dict(topic=w["topic"], fiche=str(next(Path("topics").glob(f"*/{w['topic']}.md"))), questions=qs),
+                                         ensure_ascii=False, indent=1))
         n += len(qs)
-    print(n, "questions in", len(list((OUT / "blind").glob("*.json"))), "files")
+    print(n, "questions in", len(list(d.glob("*.json"))), "files in", d)
+
+
+def cmd_needs(a):
+    """After `load`: per notion, how many more angles it needs to reach 3, and which are still free. Writes build/notions/req/<id>.json
+    again (same shape) with only those requests, so a second round of writers is aimed at the real gaps."""
+    cells = {tuple(k.split("|", 1)): set(v) for k, v in json.loads((OUT / "cells.json").read_text()).items()}
+    order = ["why", "app", "dis", "lim", "int", "def"]
+    tot = collections.Counter()
+    for tid, (n, have) in agreed().items():
+        if not re.search(a.only or SCOPE, f"{n['course']}/{tid}"):
+            continue
+        reqs, notions = [], []
+        for k, x in enumerate(n["notions"], 1):
+            got = cells.get((tid, x["name"][:160]), set())
+            notions.append(dict(n=k, name=x["name"], gloss=x["gloss"], has=sorted(got)))
+            for g in [g for g in order if g not in got][:max(0, 3 - len(got))]:
+                reqs.append(dict(notion=k, angle=g))
+        fiche = next(Path("topics").glob(f"*/{tid}.md"))
+        rejected = []             # what the second reviewer refused for this fiche, with its reason: what not to write again
+        wf = OUT / "w" / f"{tid}.luna.json"
+        if wf.exists():
+            by = {x["q"]["id"]: x for x in json.loads(wf.read_text())["kept"]}
+            for r2f in sorted((OUT / "r2").glob(f"{tid}.luna*.json")):
+                for v in json.loads(r2f.read_text())["verdicts"]:
+                    if not v["ok"] and v["id"] in by:
+                        rejected.append(dict(angle=by[v["id"]]["angle"], prompt=by[v["id"]]["q"]["prompt"][:200], why=v["why"][:160]))
+        D.write(OUT / "req" / f"{tid}.json", json.dumps(dict(topic=tid, course=n["course"], title=meta(fiche.read_text(), "title"), fiche=str(fiche),
+                notions=notions, angles={g: ANGLE_HOW[g] for g in ANGLES}, requests=reqs, rejected_before=rejected[:12],
+                out=str(OUT / "w" / f"{tid}.luna.json")), ensure_ascii=False, indent=1))
+        tot[n["course"]] += len(reqs)
+    print(dict(tot), "questions still needed to bring every notion to 3 angles")
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["notions", "tag", "matrix", "gaps", "write", "review", "requests", "check", "load", "blind"])
+    ap.add_argument("cmd", choices=["notions", "tag", "matrix", "gaps", "write", "review", "requests", "check", "load", "blind", "needs"])
     ap.add_argument("--only", default=""); ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--taggers", default="AB"); ap.add_argument("--limit", type=int, default=0)
     a = ap.parse_args()
